@@ -1,0 +1,3 @@
+stonesoup==1.9.1
+numpy
+mpmath
