@@ -1,6 +1,6 @@
 # User guide
 
-How to use `navi-tracking-library`, a Go library for state estimation and target tracking (Kalman, extended Kalman and unscented Kalman filters) that follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup).
+How to use `tracking-library`, a Go library for state estimation and target tracking (Kalman, extended Kalman and unscented Kalman filters) that follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup).
 
 **Contents**
 

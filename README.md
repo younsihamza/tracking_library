@@ -1,4 +1,4 @@
-# navi-tracking-library
+# tracking-library
 
 A Go library for state estimation and target tracking: **Kalman, extended Kalman and unscented Kalman filters**, with swappable motion models, sensor models and filters. It follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup) and is checked numerically against it, so your Go backends can track targets natively.
 

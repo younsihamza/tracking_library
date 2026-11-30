@@ -1,5 +1,5 @@
-navi-tracking-library
-=====================
+tracking-library
+================
 
 This library follows the component architecture of Stone Soup and reuses
 algorithms and reference data derived from it. The test fixtures in
