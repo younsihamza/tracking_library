@@ -562,3 +562,43 @@ func BenchmarkJPDACluster(b *testing.B) {
 		})
 	}
 }
+
+// HypothesiseLog returns Blackman's log-likelihood-ratio increments, and the
+// normalised weights are their softmax.
+func TestPDAHypothesiseLog(t *testing.T) {
+	const pd, pg, lambda, s = 0.9, 0.99, 0.02, 1.5
+	h, _ := pdaRig(t, association.PDAConfig{PDetect: pd, PGate: pg, ClutterDensity: lambda})
+	tr := trackAt(t, "a", 0, 0)
+	dets := []state.Detection{det(t, 1, 0), det(t, 0, -2), det(t, 30, 30)}
+	got, err := h.HypothesiseLog(tr, dets, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []float64{
+		math.Log(1 - pd*pg),
+		math.Log(pd/lambda) - math.Log(2*math.Pi*s) - 1.0/(2*s),
+		math.Log(pd/lambda) - math.Log(2*math.Pi*s) - 4.0/(2*s),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d hypotheses, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if math.Abs(got[i].Weight-want[i]) > 1e-12 {
+			t.Errorf("hypothesis %d: log weight %.15g, want %.15g", i, got[i].Weight, want[i])
+		}
+	}
+	norm, _ := h.HypothesiseWeighted(tr, dets, epoch)
+	var z float64
+	for _, w := range want {
+		z += math.Exp(w)
+	}
+	for i := range want {
+		if math.Abs(norm[i].Weight-math.Exp(want[i])/z) > 1e-12 {
+			t.Errorf("normalised weight %d = %v, want %v", i, norm[i].Weight, math.Exp(want[i])/z)
+		}
+	}
+	est, _ := pdaRig(t, association.PDAConfig{PDetect: pd, PGate: pg})
+	if _, err := est.HypothesiseLog(tr, dets, epoch); err == nil {
+		t.Error("HypothesiseLog with an estimated clutter density should fail")
+	}
+}

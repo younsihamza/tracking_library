@@ -103,6 +103,9 @@ func NewPDAHypothesiser(p filter.Predictor, u filter.Updater, cfg PDAConfig) (*P
 	return &PDAHypothesiser{predictor: p, updater: u, cfg: cfg}, nil
 }
 
+// Config returns the hypothesiser's parameters.
+func (h *PDAHypothesiser) Config() PDAConfig { return h.cfg }
+
 // HypothesiseWeighted implements WeightedHypothesiser. The hypotheses
 // reference the elements of dets, which must stay in place while they are in
 // use.
@@ -112,6 +115,51 @@ func NewPDAHypothesiser(p filter.Predictor, u filter.Updater, cfg PDAConfig) (*P
 // measurement model, so bearings near ±π are not treated as far apart (Stone
 // Soup's density does not wrap).
 func (h *PDAHypothesiser) HypothesiseWeighted(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
+	out, err := h.logWeights(track, dets, t)
+	if err != nil {
+		return nil, err
+	}
+	// Normalise in the log domain, so tiny densities (a detection far outside the
+	// gate, with IncludeAll) neither underflow nor overflow.
+	maxLog := math.Inf(-1)
+	for _, w := range out {
+		maxLog = math.Max(maxLog, w.Weight)
+	}
+	var total float64
+	for i := range out {
+		out[i].Weight = math.Exp(out[i].Weight - maxLog)
+		total += out[i].Weight
+	}
+	if !(total > 0) || math.IsInf(total, 0) || math.IsNaN(total) {
+		return nil, errors.New("association: hypothesis weights are not finite")
+	}
+	for i := range out {
+		out[i].Weight /= total
+	}
+	return out, nil
+}
+
+// HypothesiseLog returns the same hypotheses as HypothesiseWeighted, in the
+// same order (missed detection first), but with each Weight holding the
+// unnormalised natural logarithm of the hypothesis weight:
+//
+//	ln(1 − P_D·P_G)                      for the missed detection
+//	ln(P_D / λ) + ln N(z; ẑ, S)          for a detection
+//
+// These are Blackman's track-score increments: the log-likelihood ratio of the
+// hypothesis against the detection being a false alarm. Multi-hypothesis
+// tracking adds them up along an association history. They need a fixed
+// clutter density λ, so HypothesiseLog returns an error when ClutterDensity is
+// zero (estimated).
+func (h *PDAHypothesiser) HypothesiseLog(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
+	if h.cfg.ClutterDensity == 0 {
+		return nil, errors.New("association: log-likelihood ratios need a fixed ClutterDensity")
+	}
+	return h.logWeights(track, dets, t)
+}
+
+// logWeights computes the hypotheses with unnormalised log weights.
+func (h *PDAHypothesiser) logWeights(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
 	if track == nil || track.Len() == 0 {
 		return nil, errors.New("association: empty track")
 	}
@@ -194,26 +242,10 @@ func (h *PDAHypothesiser) HypothesiseWeighted(track *state.Track, dets []state.D
 		}
 	}
 
-	// Normalise in the log domain, so tiny densities (a detection far outside the
-	// gate, with IncludeAll) neither underflow nor overflow.
-	logMissed := math.Log1p(-h.cfg.PDetect * h.cfg.PGate)
-	maxLog := logMissed
-	for _, c := range cands {
-		maxLog = math.Max(maxLog, c.logW)
-	}
 	out := make([]Weighted, 0, len(cands)+1)
-	out = append(out, Weighted{Hypothesis: state.Hypothesis{Prediction: predict(t)}, Weight: math.Exp(logMissed - maxLog)})
-	total := out[0].Weight
+	out = append(out, Weighted{Hypothesis: state.Hypothesis{Prediction: predict(t)}, Weight: math.Log1p(-h.cfg.PDetect * h.cfg.PGate)})
 	for _, c := range cands {
-		w := math.Exp(c.logW - maxLog)
-		out = append(out, Weighted{Hypothesis: c.hyp, Weight: w})
-		total += w
-	}
-	if !(total > 0) || math.IsInf(total, 0) || math.IsNaN(total) {
-		return nil, errors.New("association: hypothesis weights are not finite")
-	}
-	for i := range out {
-		out[i].Weight /= total
+		out = append(out, Weighted{Hypothesis: c.hyp, Weight: c.logW})
 	}
 	return out, nil
 }

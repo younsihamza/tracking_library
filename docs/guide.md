@@ -32,7 +32,8 @@ You give the library a motion model (how targets move), a measurement model (wha
 | Linear sensors; 2D bearing-range sensor | Nonlinear motion models |
 | Measures (Mahalanobis, Euclidean), gating, hypotheses | A logging interface |
 | Nearest-neighbour and global nearest-neighbour (optimal assignment) association | Faster JPDA for dense scenes (EHM, belief propagation) |
-| PDA and JPDA probabilistic association, with a Gaussian-mixture tracker | |
+| PDA and JPDA probabilistic association, with a Gaussian-mixture tracker | Faster MHT for large clusters (better bounds, Lagrangian relaxation) |
+| Multi-hypothesis tracking (MHT): association decided a few scans late | |
 | Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | |
 | Single- and multi-target tracker loops | |
 | Seeded simulators; OSPA and GOSPA tracking metrics | |
@@ -57,6 +58,7 @@ Packages you will import:
 | `state` | `GaussianState`, `Detection`, `MeasurementPrediction`, `Hypothesis`, `Track` |
 | `filter` | Kalman, extended and unscented predictors and updaters; Gaussian-mixture reduction |
 | `association` | Measures, gates, hypothesisers; nearest-neighbour, GNN, PDA and JPDA associators |
+| `association/mht` | Multi-hypothesis tracking |
 | `lifecycle` | Track initiators and deleters |
 | `tracker` | The multi- and single-target tracking loops |
 | `simulate` | Ground truth, detections and clutter for tests and demos |
@@ -455,7 +457,71 @@ Read it as a measurement of one scene, not a ranking. PDA is a single-target met
 
 **Several sensors.** Detection probability and clutter density belong to the sensor, and a `PDAHypothesiser` has just one of each. The pattern that works is one `JPDA` (hence one hypothesiser) per sensor, behind a small `MixtureAssociator` that you point at the right one before each `Step`, and one `Step` per sensor at the same timestamp. A track can then be updated by every sensor in one time step. (A single `Step` that carries all the sensors' detections also runs, but then one detection probability and one clutter density must serve all three.) The test's `perSensor` type is a worked example.
 
-### 8.5 Deleting tracks
+### 8.5 Multi-hypothesis tracking (MHT)
+
+Every associator so far settles a scan's association on that scan. When targets stay close for several scans, the scan that would have told them apart has not happened yet, and the decision, once made, is never revisited. **MHT keeps, for every track, several association histories alive**: which detection, or none, it took at each of the last few scans, each with its own estimate and score. Every scan it chooses the best set of histories that do not share a detection, and an association becomes **final only `Window − 1` scans later** (N-scan pruning). Runnable: [`examples/mht`](../examples/mht/main.go).
+
+```go
+hyp, err := association.NewPDAHypothesiser(predictor, updater, association.PDAConfig{
+    PDetect: 0.9, PGate: 0.99,
+    ClutterDensity: 0.3 / (160 * 60), // must be given: scores are likelihood ratios against clutter
+})
+assoc, err := mht.New(mht.Config{
+    Hypothesiser: hyp,
+    Updater:      updater, // the tracker's own updater
+    Window:       3,       // decide 2 scans late
+    OnCommit: func(c mht.Commit) {
+        // c.Track took c.Detection (nil: missed) at c.Time, final; c.State is the estimate then.
+    },
+})
+
+trk, err := tracker.NewMultiTarget(tracker.Config{Associator: assoc, /* updater, initiator, deleter as usual */})
+// ... at the end of the stream:
+assoc.Flush() // commit the associations still pending
+```
+
+**What you get, and when.** `mht.Associator` is an ordinary `DataAssociator`, so it plugs into the tracker unchanged. Each scan it hands the tracker the current best guess, which is what `Track.States` records. That guess can be revised: a later scan can change which history is best. The answer MHT finally settles on arrives through `OnCommit`, `Window − 1` scans late, so `Track.States` and the committed histories can differ. A track that the tracker deletes has its pending associations committed at the next scan; call `Flush` at the end of a stream for the rest.
+
+**Scores.** A history's score is the sum of Blackman's log-likelihood ratios along it: ln(P_D/λ) + ln N(z; ẑ, S) for a detection and ln(1 − P_D·P_G) for a miss (`PDAHypothesiser.HypothesiseLog`). The best set of histories is found **exactly**, separately for each cluster of tracks that share a detection: a cluster that only involves the current scan is a 2D assignment; otherwise branch and bound searches it.
+
+| `mht.Config` field | Meaning |
+|---|---|
+| `Window` | N: how many scans of differing history are kept, and how late (N − 1 scans) an association becomes final. 1 decides at once, which is GNN with likelihood costs. |
+| `MaxLeavesPerTrack` | Keep at most this many histories per track (the best, always including the chosen one). 0: no cap. |
+| `ScoreRatio` | Drop histories more than this many nats below the track's best. 0: off. |
+| `MaxSearchNodes` | Search budget per cluster per scan (default 1,000,000). When it runs out the best solution found so far is used, which is always valid, and `Stats().BudgetExhausted` counts it. |
+
+**What it buys, measured.** The full tracker on two targets in close parallel and on two crossing at a shallow angle (detection probability 0.95, 0.3 clutter detections per scan), 60 paired runs, mean GOSPA and identity switches per run. MHT is scored on its live estimates and on what it committed; GNN and JPDA never revise, so for them the two are the same.
+
+| Scene | GNN | JPDA | MHT window 3, live | committed | MHT window 5, live | committed |
+|---|---|---|---|---|---|---|
+| parallel 3 m | 2.890 / 1.57 | 3.536 / 1.55 | 2.669 / 1.33 | 2.654 / 1.07 | 2.625 / 1.85 | 2.591 / **1.02** |
+| parallel 5 m | 2.991 / 1.52 | 3.375 / 1.30 | 2.704 / 1.25 | 2.694 / **0.78** | 2.671 / 1.53 | 2.650 / 1.15 |
+| parallel 8 m | 2.810 / 0.72 | 2.988 / 0.90 | 2.712 / 0.57 | 2.704 / **0.47** | 2.678 / 0.60 | 2.658 / 0.53 |
+| crossing 6° | 2.915 / 1.60 | 3.528 / 1.72 | 2.753 / 1.73 | 2.734 / 1.13 | 2.685 / 2.13 | 2.650 / **0.90** |
+| crossing 10° | 2.873 / 1.08 | 3.188 / 0.98 | 2.769 / 1.12 | 2.759 / 0.70 | 2.688 / 1.33 | 2.669 / **0.62** |
+| crossing 20° | 2.685 / 0.67 | 2.669 / 0.55 | 2.663 / 0.75 | 2.655 / 0.62 | 2.624 / 0.80 | 2.608 / **0.43** |
+
+(GOSPA / identity switches per run; lower is better.)
+
+- **GOSPA:** MHT's is the lowest in every scene, live and committed.
+- **Committed histories switch identities less than GNN or JPDA:** with window 5 in all six scenes, with window 3 in five (not at 20°).
+- **Live estimates can switch more.** MHT's best guess flips while the evidence is still coming in, so its live identities are less stable than GNN's in the crossing scenes, and more so with a longer window (at 6°: 1.73 with window 3, 2.13 with window 5, against GNN's 1.60). If what you act on is the live estimate, a longer window is not better; if you can wait for the commits, it is.
+- With the tracks fixed and the true origin of every detection known, a window of 4 instead of 1 reduced committed jumps from one target to another by 8–20% (`TestLateDecisionsJumpLess`). The gain is modest because much of the ambiguity is beyond what any window can resolve when the targets are closer than a few noise widths.
+
+`TestMHTOnCloseAndCrossingTargets` measures this table and guards the committed results.
+
+**Cost.** The number of histories grows roughly as (1 + gated detections)^(Window − 1) per track, and the exact search grows exponentially with the size of a cluster of competing tracks. Per scan, for tracks in close parallel that all compete (`BenchmarkMHT`):
+
+| Competing tracks | Window 2 | Window 3 | Window 4 | Window 4, `MaxLeavesPerTrack: 10` |
+|---|---|---|---|---|
+| 2 | 0.15 ms | 0.26 ms | 0.6 ms | 0.26 ms |
+| 5 | 0.5 ms | 2.5 ms | 10 ms | 1.3 ms |
+| 10 | 1.7 ms | 11 ms | 95 ms | 52 ms |
+
+Use windows of 2–4, cap the histories, and keep MHT for scenes where tracks genuinely compete; clusters of non-interacting tracks cost almost nothing. Large dense clusters need better bounds (Lagrangian relaxation, as Stone Soup uses), which is not implemented yet.
+
+### 8.6 Deleting tracks
 
 A *deleter* decides when a track is no longer worth keeping.
 
@@ -603,7 +669,7 @@ The test suite uses the same statistics (`filter/kalman_consistency_test.go`) an
 - `Update`: detection or state length does not match the model; non-finite measurement; **innovation covariance not positive definite**; model singular at the predicted state (a bearing-range target exactly on the sensor).
 - `association`: a hypothesiser reports the offending detection by index when a detection does not match its model or the innovation covariance is not positive definite.
 - `lifecycle`: an initiator reports a detection with no measurement model, a model that cannot be inverted, or a model/prior dimension mismatch. A detection that cannot start a track for a numerical reason (the update is refused) is **skipped, not reported**: with clutter that is normal.
-- `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
+- `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `mht.New`: a hypothesiser without a fixed clutter density, a window below 1, negative caps or budget. `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
 - `tracker.Step`: a scan earlier than the previous one (`tracker.ErrOutOfOrder`), a detection not stamped with the scan time, a detection with no measurement, and failures from the associator or initiator. When it fails, nothing has changed.
 
 When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called, if you set it. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
@@ -630,6 +696,8 @@ When `Update` returns an error, nothing was modified. Inside the tracker a refus
 - **JPDA's claiming rule** (section 8.4): with a few close targets, `ClaimBestOnly` gets the second target picked up promptly; in a crowd with several sensors it makes the initiator start duplicate tracks.
 - **JPDA clusters.** A cluster of competing tracks that is too large returns `ErrTooManyHypotheses`, and `Step` then drops the whole scan unless you fall back to PDA yourself.
 - **Clutter density units.** It is per unit of *measurement* space, so a bearing-range sensor's value is per radian·metre, not per m².
+- **MHT's live estimates are not its answer.** `Track.States` holds MHT's best guess at each scan, which it may later revise; the settled associations come through `OnCommit`, `Window − 1` scans late. Call `Flush` at the end of a stream.
+- **MHT cost** grows exponentially with the window and with the size of a cluster of competing tracks (section 8.5): cap histories with `MaxLeavesPerTrack`.
 - **Identity swaps** between closely spaced targets. Global nearest neighbour reduces them; OSPA and GOSPA cannot detect them.
 
 ## 13. How it compares with Stone Soup
@@ -690,6 +758,14 @@ On those crossing scenarios Stone Soup's own scores show GNN modestly ahead of n
 | The multi-target and single-target tracker loops with PDA | 60 recorded streams, 1,502 scans, 2,245 track-scans | Same set of tracks and estimates after every scan |
 | The same with JPDA | 60 streams, 1,502 scans, 2,220 track-scans | Same |
 
+**Phase 5 (MHT)** was checked against Stone Soup's multi-frame assignment (`MFADataAssociator` with `MFAHypothesiser` over an unnormalised `PDAHypothesiser`), on 46 scenarios of fixed tracks: 3 with targets in close parallel, 3 crossing at a shallow angle, and 40 random ones (Kalman and EKF, windows 2–4, varied detection probability, gate and clutter), 760 scans in all.
+
+| Reference | Result |
+|---|---|
+| Stone Soup's formulation with the global problem solved **exactly** (its own SCIP solver given the whole problem) | Every scan of all 46 scenarios agrees: the chosen histories and their estimates, all 14,604 surviving histories and their weights (within 3e-13), and all 1,681 committed associations |
+| `MFADataAssociator` as shipped | 35 scenarios agree on every scan. In the other 11 its Lagrangian relaxation stopped short of the optimum (it is capped at 10 iterations): Go's choice costs less, by 0.97 nats on average, and in each case the test confirms by brute force that Go's choice is optimal and that Stone Soup's is a valid choice among the same histories costing exactly what Stone Soup reported. |
+| Murty's k-best assignment | No k-best solver in SciPy; checked against brute-force enumeration on 3,000 random problems (rectangular, with forbidden pairs, more solutions asked for than exist) |
+
 **More deliberate differences**:
 
 10. **OSPA with p > 1.** Stone Soup chooses the assignment that minimises the sum of distances and then reports the p-th power mean, which is not the minimum of that quantity. Go minimises the sum of p-th powers, which is the definition, and is checked against an independent brute force. For p = 1 they are identical. On 4 of the 500 random cases with p > 1, Stone Soup's value was higher than the true OSPA, by up to 0.2%.
@@ -698,6 +774,8 @@ On those crossing scenarios Stone Soup's own scores show GNN modestly ahead of n
 13. **JPDA enumeration.** Stone Soup enumerates the product of every track's hypotheses, whatever the tracks. Go enumerates only within clusters of tracks that share a candidate detection, which gives the same marginals, and caps the work (`ErrTooManyHypotheses`). The results agree to rounding.
 14. **PDA parameters.** Stone Soup defaults `prob_detect` to 0.85 and `prob_gate` to 0.95; Go makes you choose. A gate probability of 1 (infinite gate) is rejected. A non-positive-definite innovation covariance is an error in Go, where Stone Soup substitutes the nearest positive-definite matrix.
 15. **Claiming.** Go adds `ClaimBestOnly`; the default is Stone Soup's rule.
+16. **MHT optimisation.** Go solves each cluster's global hypothesis exactly; Stone Soup's MFA solves the whole problem approximately. Where they differ Go's answer is the better one (see above), so later scans can differ too.
+17. **MHT structure.** Stone Soup keeps a track's histories as tagged components of a Gaussian mixture and returns them all; Go keeps them inside the associator and gives the tracker one hypothesis per track, the current best, with final decisions through `OnCommit`. The histories, weights and pruning are the same.
 
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
@@ -717,16 +795,17 @@ models/       motion and sensor models (no dependency on state)
 state/        GaussianState, Detection, MeasurementPrediction, Track
 filter/       Kalman, extended and unscented predictors/updaters; mixture reduction
 association/  measures, gates, hypothesisers; nearest-neighbour, GNN, PDA and JPDA associators
+  mht/        multi-hypothesis tracking
 lifecycle/    initiators and deleters
 tracker/      multi- and single-target tracking loops
 metrics/      OSPA and GOSPA
 simulate/     ground-truth and detection simulators
 examples/     runnable programs used throughout this guide
-internal/     shared helpers (angles, matrices, the Hungarian solver, fixture loading, test helpers)
+internal/     shared helpers (angles, matrices, the Hungarian and Murty solvers, fixture loading, test helpers)
 scripts/      Stone Soup fixture and sweep generators
 testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
               association, lifecycle and tracker scenarios), phase4/ (assignment, GNN,
-              PDA/JPDA, metrics, crossing targets)
+              PDA/JPDA, metrics, crossing targets), phase5/ (multi-frame assignment)
 ```
 
 **Tests that compare against Stone Soup.** The Go tests never call Python: they replay JSON recorded from Stone Soup (committed under `testdata/`). Regenerate only on purpose:
@@ -738,6 +817,7 @@ venv/bin/python scripts/gen_fixtures.py --out testdata/fixtures
 venv/bin/python scripts/gen_sweep.py --out testdata/sweep
 venv/bin/python scripts/gen_phase3.py --out testdata/phase3
 (cd scripts && ../venv/bin/python gen_phase4.py --out ../testdata/phase4)
+(cd scripts && ../venv/bin/python gen_phase5.py --out ../testdata/phase5)   # needs ortools
 ```
 
 Output is deterministic for a given Stone Soup version, which each file records. A failure message names the scenario, step, field and index with both values, so you can see exactly where Go and Stone Soup part ways.
