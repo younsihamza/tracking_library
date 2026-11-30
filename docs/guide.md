@@ -27,7 +27,7 @@ You give the library a motion model (how targets move), a measurement model (wha
 
 | Available now | Not implemented yet |
 |---|---|
-| Linear Kalman, extended (EKF) and unscented (UKF) filters | Smoothers, IMM, particle filter |
+| Linear Kalman, extended (EKF) and unscented (UKF) filters; RTS smoother for recorded tracks; IMM for manoeuvring targets; particle filter for non-Gaussian problems | IMM and particle filter inside the tracker (they are standalone filters) |
 | Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | 3D elevation/bearing/range, sensor rotation |
 | Linear sensors; 2D bearing-range sensor | Nonlinear motion models |
 | Measures (Mahalanobis, Euclidean), gating, hypotheses | A logging interface |
@@ -158,6 +158,8 @@ Each is a **one-axis** model. Build one per axis and join them with `models.NewC
 
 Axes may use different models and different `q` (for example a fast-manoeuvring `x` and a steady `y`).
 
+**A turning target.** `models.NewKnownTurnRate(qx, qy, omega)` is a different kind of model: a 2D coordinated turn at a *known* rate `omega` (radians per second; positive is counter-clockwise, zero is constant velocity), with the state `[x, vx, y, vy]` and the process noise of two constant-velocity axes. It is exactly Stone Soup's `KnownTurnRate`. A fixed turn rate is rarely true for long, so its use is as one mode of an IMM (section 6.5), which switches between it and constant velocity.
+
 A model works for any interval, including zero (two reports at the same instant) and long gaps.
 
 ### 5.2 Measurement models
@@ -250,6 +252,120 @@ ukfU, err := filter.NewUnscentedKalmanUpdater(sensor, params)
 ### 6.3 Predicting the measurement
 
 `updater.PredictMeasurement(prediction, model)` returns what the sensor *should* report if the filter is right: the expected measurement `Mean`, the innovation covariance `Covar` (S) and the state-measurement `CrossCovar`. Pass `nil` as the model to use the updater's own. This is what gating and association are built on ([section 8](#8-association-gating-and-track-initiation)).
+
+### 6.4 Smoothing a finished track
+
+A filter's estimate at time k uses the measurements up to k. When a whole track has been recorded, the measurements after k tell you something about k as well, and the **RTS smoother** folds them in by running backwards over the track. The smoothed estimate is closer to the truth and its covariance is smaller. It is for reprocessing recorded data, not for live tracking. Runnable: [`examples/smoother`](../examples/smoother/main.go).
+
+```go
+smoother, err := filter.NewRTSSmoother(motion) // the transition model the track was filtered with
+smoothed, err := smoother.SmoothTrack(track)   // or smoother.Smooth(states) for a plain slice
+// smoothed[k] is the estimate at the time of track.States[k]
+```
+
+In simulation with 30% missed detections, the RMS position error fell from 3.43 m (filter) to 1.87 m (smoother), averaged over 200 runs. The smoothed covariances are honest: their mean NEES is 4.02 for a 4-dimensional state (`TestRTSSmootherImprovesAccuracyAndIsConsistent`).
+
+What to know:
+
+- **Use the filter's own model.** The smoother recomputes each step's prediction from the transition model, so it must be the one the track was filtered with. If it is not, the predicted covariance may fail to be positive definite and `Smooth` returns an error saying so.
+- **Missed detections are fine**: a prediction-only estimate is smoothed like any other, and information from after a gap reaches the estimates before it. Several estimates at one timestamp (one scan processed once per sensor) are fine too.
+- **It needs the whole contiguous history.** A track trimmed by `Track.MaxHistory` is smoothed only over what it still holds.
+- **It is exact only for tracks from a plain Kalman filter.** Tracks whose estimates were merged (PDA, JPDA) or revised (MHT) were not produced by one Kalman recursion, so smoothing them is an approximation.
+- The last estimate is returned unchanged, and smoothing never increases uncertainty.
+
+### 6.5 Following a manoeuvring target: the IMM
+
+A target that flies straight, then turns, is badly served by one motion model: a constant-velocity filter tuned for the straight legs loses the target in the turn, and one with enough noise to follow the turn is noisy the rest of the time. The **Interacting Multiple Model** filter runs one filter per hypothesis about the motion in parallel, weighs them by how well each explains the measurements, and lets the weights shift as the target manoeuvres. Runnable: [`examples/imm`](../examples/imm/main.go).
+
+```go
+mode := func(tm models.TransitionModel) filter.Mode {
+    p, _ := filter.NewKalmanPredictor(tm)
+    return filter.Mode{Predictor: p, Updater: updater} // an EKF or UKF pair works too
+}
+left, _ := models.NewKnownTurnRate(0.05, 0.05, +0.15)
+right, _ := models.NewKnownTurnRate(0.05, 0.05, -0.15)
+imm, err := filter.NewIMM([]filter.Mode{mode(straight), mode(left), mode(right)}, [][]float64{
+    {0.94, 0.03, 0.03}, // π[i][j]: probability of going from mode i to mode j in one step
+    {0.06, 0.94, 0.00},
+    {0.06, 0.00, 0.94},
+})
+
+cur, err := filter.NewIMMState([]state.GaussianState{prior, prior, prior}, []float64{0.8, 0.1, 0.1})
+for each scan {
+    pred := imm.Predict(cur, scanTime)       // mixes the modes' estimates, then predicts each
+    cur, err = imm.Update(pred, detection)   // updates each mode and re-weighs them; skip it on a missed detection (cur = pred)
+    est := cur.Combined()                    // the overall estimate; cur.Probs are the mode probabilities
+}
+```
+
+**What the numbers mean.** `switching[i][j]` is the chance of going from mode *i* to mode *j* between two steps. A large diagonal says "targets keep doing what they are doing", and the off-diagonal entries are how readily the filter lets go of a mode. After `Predict` the probabilities are the predicted ones (what a target that is not measured this step would have); after `Update` they are the posterior ones. A missed detection is just a `Predict` with no `Update`: the probabilities keep moving through the chain, and after a long gap they settle at the chain's stationary distribution.
+
+**Measured.** A target flies straight for 20 s, turns at 0.15 rad/s for 20 s, and flies straight again (3 m sensor, one report a second, 200 runs). RMS position error in metres, first straight leg / turn / second straight leg / whole run:
+
+| Filter | Straight | Turn | Straight | Whole run |
+|---|---|---|---|---|
+| IMM (constant velocity, left turn, right turn) | 2.64 | 2.70 | 2.78 | **2.71** |
+| Constant velocity | 2.44 | 24.28 | 15.06 | 16.67 |
+| Constant velocity with 16× the noise | 2.84 | 6.69 | 3.73 | 4.73 |
+| Turn assumed throughout | 23.74 | 16.30 | 26.86 | 22.79 |
+
+A filter tuned for straight flight is a little better on the first leg (2.44 m against 2.64 m: switching between modes has a price), then loses the target in the turn and needs the rest of the run to recover. Raising its noise follows the turn but costs accuracy everywhere. The IMM's mean probability on the turn mode is 0.90 well inside the turn, and on constant velocity 0.88 well inside the first straight leg (`TestIMMFollowsAManoeuvringTarget`).
+
+Limits to know about:
+
+- **All modes share one state space and dimension.** To mix models of different size (constant velocity and constant acceleration), write them in the larger state.
+- **The turn rates are yours to choose.** `KnownTurnRate` modes cover turns near their `omega`; a target turning much faster or slower than every mode is followed by whichever is closest. Use several rates if turns vary.
+- **It is a standalone filter, not yet a tracker component.** An `IMMState` is not a `GaussianState`, so `tracker` and `Track` do not carry it; you keep the `IMMState` per target yourself, as in the example, and append `Combined()` to a track if you want one.
+- **A mode's probability can get very small but is never forced up.** There is no probability floor; a mode recovers through the switching matrix.
+
+### 6.6 Problems no Gaussian can describe: the particle filter
+
+The filters so far summarise what they know as a mean and a covariance. That fails when the posterior is curved, or has two lumps, or the measurement noise has heavy tails. A **particle filter** keeps instead a cloud of thousands of possible states, each with a weight; moving the cloud through the motion model is the prediction, and re-weighting each particle by how well it explains a measurement is the update. It can represent any posterior, at the cost of sampling error and computing time. Runnable: [`examples/particle`](../examples/particle/main.go).
+
+```go
+rng := rand.New(rand.NewPCG(1, 2)) // yours to seed: it makes runs reproducible
+
+cloud, err := filter.SampleGaussian(prior, 5000, rng)        // N particles from a Gaussian prior, equal weights
+predictor, err := filter.NewParticlePredictor(motion, rng)   // x' = f(x) + noise drawn from Q
+updater, err := filter.NewParticleUpdater(filter.ParticleUpdaterConfig{
+    Model:       sensor,                         // Gaussian measurement noise from the model's covariance
+    Resampler:   filter.SystematicResampler{},   // or MultinomialResampler{}
+    ESSFraction: 0.5,                            // resample when the effective sample size falls below half the particles
+    Rng:         rng,
+})
+
+for each scan {
+    cloud = predictor.Predict(cloud, scanTime)
+    cloud, err = updater.Update(cloud, detection)   // skip on a missed detection
+    est := cloud.Estimate()                          // weighted mean and covariance; cloud.Particles and cloud.LogWeights are the whole posterior
+}
+```
+
+**Weights degenerate, so particles are resampled.** After a few updates most weights are tiny and a handful of particles carry the posterior. `cloud.ESS()` is the effective sample size, 1/Σwᵢ²: N for equal weights, 1 for one particle carrying everything. When it falls below `ESSFraction·N` the updater resamples: it draws N survivors in proportion to the weights, so good particles are copied and bad ones vanish, and gives them equal weights. `SystematicResampler` (one random offset, then N equally spaced points) is the usual choice and has the least variance; `MultinomialResampler` draws each independently. There is no default policy: you choose the resampler and the threshold.
+
+**Non-Gaussian measurement noise.** Set `ParticleUpdaterConfig.LogLikelihood` to replace the Gaussian measurement noise with any `ln p(z | x)`, up to a constant common to all particles. A Student-t likelihood, for example, treats an outlier as unlikely, not as decisive.
+
+**Measured.** Three tests, all in `filter`:
+
+- *A curved posterior* (`TestParticleFilterCapturesANonGaussianPosterior`). A range-only sensor at the origin reads 60 m for a target believed to be near (50, 0) ± 25 m. The exact posterior, integrated on a grid, is an arc with mean (53.28, 0.00) and variances 95.6 and 666.0:
+
+  | Filter | Mean error | Covariance error |
+  |---|---|---|
+  | Particle filter, 200,000 particles | 0.29 m | 1.6% |
+  | Unscented Kalman filter | 0.67 m | 6.6% |
+  | Extended Kalman filter | 6.66 m | 14.9% (it reports a variance of 4.0 for x, against the true 95.6) |
+
+- *Outliers* (`TestParticleFilterWithHeavyTailedNoise`). A tracked target with every tenth position measurement off by up to 80 m: RMS position error 10.66 m for the Kalman filter and 2.33 m for a particle filter with a Student-t likelihood (40 runs).
+- *Agreement with the Kalman filter* (`TestParticleFilterApproachesTheKalmanFilter`). On a linear-Gaussian problem the Kalman filter is exact, and 5,000 particles stay within a mean squared Mahalanobis distance of 0.013 of it (a random draw from the posterior would score 4).
+
+What to know:
+
+- **It samples, so results vary with the seed**, and the error shrinks only as 1/√N. Use the exact filters when the problem is Gaussian: they are exact and much cheaper.
+- **Particle impoverishment.** Repeated resampling can leave many copies of few distinct particles, especially with very accurate measurements and little process noise. Add process noise, use more particles, or resample less often (a lower `ESSFraction`). Stone Soup's regularisers, which jitter the survivors, are not implemented.
+- **`Update` returns an error if no particle can explain the detection** (every weight zero), for example a gross outlier under a Gaussian likelihood. Use a heavy-tailed `LogLikelihood`, or gate the detection first.
+- **It is a standalone filter, not a tracker component**, like the IMM: a `ParticleState` is not a `GaussianState`. Keep one per target and append `Estimate()` to a track if you want one.
+- **A `ParticlePredictor` and a `ParticleUpdater` own their random generators** and are not safe for concurrent use.
+- **Angles.** `Estimate` averages the state vector linearly, which is wrong for angular state components; use the particles themselves for those. Measurement residuals are wrapped through the model as usual.
 
 ## 7. Using a single filter in a service
 
@@ -669,14 +785,14 @@ The test suite uses the same statistics (`filter/kalman_consistency_test.go`) an
 - `Update`: detection or state length does not match the model; non-finite measurement; **innovation covariance not positive definite**; model singular at the predicted state (a bearing-range target exactly on the sensor).
 - `association`: a hypothesiser reports the offending detection by index when a detection does not match its model or the innovation covariance is not positive definite.
 - `lifecycle`: an initiator reports a detection with no measurement model, a model that cannot be inverted, or a model/prior dimension mismatch. A detection that cannot start a track for a numerical reason (the update is refused) is **skipped, not reported**: with clutter that is normal.
-- `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `mht.New`: a hypothesiser without a fixed clutter density, a window below 1, negative caps or budget. `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
+- `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `mht.New`: a hypothesiser without a fixed clutter density, a window below 1, negative caps or budget. `filter.NewIMM` / `NewIMMState`: no modes, a nil filter, a switching matrix that is not square, not in [0, 1] or whose rows do not sum to 1; mode estimates of different dimension or time; invalid probabilities. `IMM.Update`: a mode refusing the update (innovation covariance not positive definite, detection not matching the model) or a detection impossible under every mode. `models.NewKnownTurnRate`: negative noise or a non-finite rate. Particle filter: `NewParticleState` (no particles, mismatched dimensions or weight count, non-finite values, all weights zero), `NewParticleUpdater` (no model or likelihood, no resampler, `ESSFraction` outside (0, 1], no generator), and `Update` for a detection of the wrong length or impossible for every particle. `filter.RTSSmoother.Smooth`: an empty track, a state of the wrong dimension, times going backwards, or a predicted covariance that is not positive definite (the track was filtered with another model). `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
 - `tracker.Step`: a scan earlier than the previous one (`tracker.ErrOutOfOrder`), a detection not stamped with the scan time, a detection with no measurement, and failures from the associator or initiator. When it fails, nothing has changed.
 
 When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called, if you set it. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
 
 **Panics** (these indicate a bug in the calling code; they are not data errors):
 
-- Passing a state whose length does not match the model to `Predict`.
+- Passing a state whose length does not match the model to `Predict`, or an `IMMState` with the wrong number of modes to `IMM.Predict` or `Update`.
 - Gonum dimension mismatches in hand-built matrices.
 - Calling `Track.Last()` on an empty track.
 - A `CovarianceDeleter` whose mapping reaches beyond the track's state dimension.
@@ -696,6 +812,9 @@ When `Update` returns an error, nothing was modified. Inside the tracker a refus
 - **JPDA's claiming rule** (section 8.4): with a few close targets, `ClaimBestOnly` gets the second target picked up promptly; in a crowd with several sensors it makes the initiator start duplicate tracks.
 - **JPDA clusters.** A cluster of competing tracks that is too large returns `ErrTooManyHypotheses`, and `Step` then drops the whole scan unless you fall back to PDA yourself.
 - **Clutter density units.** It is per unit of *measurement* space, so a bearing-range sensor's value is per radian·metre, not per m².
+- **A particle filter with too few particles, or a detection no particle explains**: see section 6.6. Weights collapse (check `ESS()`), or `Update` returns an error.
+- **An IMM's probabilities after `Predict` are predicted, not posterior.** Read mode probabilities from the result of `Update` when you have a detection; from `Predict` they are what a missed detection leaves. An `IMMState` is not carried by `Track` or the trackers (section 6.5).
+- **Smoothing a track filtered with a different model.** Use the same transition model for the smoother and the filter (section 6.4).
 - **MHT's live estimates are not its answer.** `Track.States` holds MHT's best guess at each scan, which it may later revise; the settled associations come through `OnCommit`, `Window − 1` scans late. Call `Flush` at the end of a stream.
 - **MHT cost** grows exponentially with the window and with the size of a cluster of competing tracks (section 8.5): cap histories with `MaxLeavesPerTrack`.
 - **Identity swaps** between closely spaced targets. Global nearest neighbour reduces them; OSPA and GOSPA cannot detect them.
@@ -766,6 +885,33 @@ On those crossing scenarios Stone Soup's own scores show GNN modestly ahead of n
 | `MFADataAssociator` as shipped | 35 scenarios agree on every scan. In the other 11 its Lagrangian relaxation stopped short of the optimum (it is capped at 10 iterations): Go's choice costs less, by 0.97 nats on average, and in each case the test confirms by brute force that Go's choice is optimal and that Stone Soup's is a valid choice among the same histories costing exactly what Stone Soup reported. |
 | Murty's k-best assignment | No k-best solver in SciPy; checked against brute-force enumeration on 3,000 random problems (rectangular, with forbidden pairs, more solutions asked for than exist) |
 
+**Phase 6 (smoothing)** was checked against Stone Soup's `KalmanSmoother` and `ExtendedKalmanSmoother` on 150 filtered tracks (random cv/ca/rw models, steps of 0 to 2.5 s including zero-length ones, 30% missed detections, 1,953 states). Besides Stone Soup, the Go smoother is checked against an independent exact solution: the whole trajectory as one joint Gaussian conditioned on all the measurements at once, which it matches to 2.5e-11 (mean) and 7e-12 (covariance) on 200 random runs.
+
+| Comparison | Result |
+|---|---|
+| Stone Soup's smoothers on the same tracks, with missed detections stored so that Stone Soup handles them (see below) | 3,784 smoothed estimates agree: mean within 4e-13, covariance within 4e-10 (Stone Soup inverts the predicted covariance explicitly) |
+| Stone Soup's smoother as shipped, on tracks without missed detections | Agrees |
+
+**Stone Soup's smoother does not smooth across missed detections.** On a track as a filter produces it (a missed detection is a prediction-only state), `KalmanSmoother` (1.9.1) returns every state that is followed by a missed detection exactly as it went in: 538 of 538 in the fixtures, against 0 of 1,204 states followed by an update. The cause is that its loop replaces a prediction-only state by its smoothed copy and then reads that copy as "the prediction" in the next step, so the correction is zero and information from after the gap never reaches the states before it. Go smooths these states (all 480 that have a measurement after them, matching the exact solution). The reference data therefore comes in two forms: Stone Soup's natural output (which shows the quirk) and the same numbers with each missed detection stored as an update that carries a `MissedDetection` hypothesis, which Stone Soup handles correctly and Go matches. `TestStoneSoupSmootherQuirkAcrossMissedDetections` fails if a future Stone Soup version fixes this.
+
+**Phase 6 (IMM)**. Stone Soup 1.9.1 has no IMM, so the reference is FilterPy's `IMMEstimator` (2.0.0), run with the per-mode F and Q matrices taken from Stone Soup's constant-velocity and `KnownTurnRate` models.
+
+| Comparison | Result |
+|---|---|
+| `KnownTurnRate` F and Q against Stone Soup | 400 cases (both turn directions, rates from 1e-4 to 2 rad/s, steps of 0 to 7 s): F within 8e-13, Q exact |
+| IMM against FilterPy: 60 manoeuvring-target runs with 2–4 modes (constant velocity, left and right turns, a noisier constant velocity), random sticky Markov chains, steps of 0.5/1/2 s | 1,460 steps, 196,192 quantities (each mode's predicted and posterior estimate, predicted and posterior mode probabilities, combined estimate) agree within 2.5e-14. The leading mode changes in 57 of the 60 runs, so the mode switching is really exercised |
+
+Also checked without FilterPy: an IMM of one mode, or of identical modes, is the Kalman filter; with no switching it is a bank of independent filters whose mode probabilities equal the prior times the product of likelihoods, computed separately; the interaction step is worked by hand; and a coast carries the probabilities through the chain (μπᵏ).
+
+**Phase 6 (particle filter)**. A particle filter is random, so the two libraries cannot be compared sample for sample. What is deterministic given the particles is compared exactly; the rest is tested statistically against exact answers.
+
+| Comparison | Result |
+|---|---|
+| Weight update (`ParticleUpdater`, no resampling) on recorded clouds of 20–200 particles, linear and bearing-range sensors, weights spanning many orders of magnitude | 120 updates, 12,020 particles: normalised log weights, mean, covariance and effective sample size agree within 2e-14 |
+| `SystematicResampler` with its one random offset pinned, over random weights, exact ties, equal weights and impossible particles | 300 resamplings, 26,013 indices identical |
+| Prediction (sampled) against the exact Kalman prediction | 200,000 particles: mean and every covariance entry within 5 standard errors, for constant velocity and for a turn |
+| Against the exact posterior of a nonlinear problem, integrated on a grid, and of a linear-Gaussian one (the Kalman filter) | Section 6.6 |
+
 **More deliberate differences**:
 
 10. **OSPA with p > 1.** Stone Soup chooses the assignment that minimises the sum of distances and then reports the p-th power mean, which is not the minimum of that quantity. Go minimises the sum of p-th powers, which is the definition, and is checked against an independent brute force. For p = 1 they are identical. On 4 of the 500 random cases with p > 1, Stone Soup's value was higher than the true OSPA, by up to 0.2%.
@@ -776,6 +922,13 @@ On those crossing scenarios Stone Soup's own scores show GNN modestly ahead of n
 15. **Claiming.** Go adds `ClaimBestOnly`; the default is Stone Soup's rule.
 16. **MHT optimisation.** Go solves each cluster's global hypothesis exactly; Stone Soup's MFA solves the whole problem approximately. Where they differ Go's answer is the better one (see above), so later scans can differ too.
 17. **MHT structure.** Stone Soup keeps a track's histories as tagged components of a Gaussian mixture and returns them all; Go keeps them inside the associator and gives the tracker one hypothesis per track, the current best, with final decisions through `OnCommit`. The histories, weights and pruning are the same.
+18. **Smoothing the first state.** Stone Soup leaves a track's first state unsmoothed when it is a bare prior and not an update; Go smooths it.
+19. **Smoother inputs.** Stone Soup reads each step's prediction from the hypothesis stored in the track; Go recomputes it from the transition model, which for a track filtered with that model is the same thing.
+20. **IMM likelihoods.** Go computes them in log space and does not floor them; FilterPy floors a likelihood at the smallest float (about 2e-308), which matters only when a likelihood is that small; then FilterPy treats the modes as equally unlikely, where Go still ranks them.
+21. **IMM predicted estimate.** FilterPy forms its combined *prior* estimate with the previous posterior mode probabilities; Go uses the predicted ones (μπ), as the algorithm has it. The per-mode estimates, which feed the next step, are identical, and it is only that combined prior that differs, so it was left out of the comparison.
+22. **IMM missed detections.** FilterPy does not propagate mode probabilities through the chain when `predict` is called without `update`; Go does.
+23. **Particle resampling policy.** Stone Soup's `ESSResampler` defaults its threshold to N/2; Go makes you choose `ESSFraction` and the resampler. Go's `SystematicResampler` sorts the particles by weight first, as Stone Soup's does, which is what makes the indices identical for a given offset.
+24. **Particle filter extras not implemented.** Stone Soup's regularisers, constraint functions, proposal distributions, Rao-Blackwellised and multi-model particle filters, and flow filters.
 
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
@@ -793,7 +946,7 @@ go test ./filter -bench . -benchmem -run '^$'
 ```
 models/       motion and sensor models (no dependency on state)
 state/        GaussianState, Detection, MeasurementPrediction, Track
-filter/       Kalman, extended and unscented predictors/updaters; mixture reduction
+filter/       Kalman, extended and unscented predictors/updaters; mixture reduction; RTS smoother; IMM; particle filter
 association/  measures, gates, hypothesisers; nearest-neighbour, GNN, PDA and JPDA associators
   mht/        multi-hypothesis tracking
 lifecycle/    initiators and deleters
@@ -805,7 +958,8 @@ internal/     shared helpers (angles, matrices, the Hungarian and Murty solvers,
 scripts/      Stone Soup fixture and sweep generators
 testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
               association, lifecycle and tracker scenarios), phase4/ (assignment, GNN,
-              PDA/JPDA, metrics, crossing targets), phase5/ (multi-frame assignment)
+              PDA/JPDA, metrics, crossing targets), phase5/ (multi-frame assignment),
+              phase6/ (smoothing, turn model, IMM, particle filter)
 ```
 
 **Tests that compare against Stone Soup.** The Go tests never call Python: they replay JSON recorded from Stone Soup (committed under `testdata/`). Regenerate only on purpose:
@@ -818,6 +972,7 @@ venv/bin/python scripts/gen_sweep.py --out testdata/sweep
 venv/bin/python scripts/gen_phase3.py --out testdata/phase3
 (cd scripts && ../venv/bin/python gen_phase4.py --out ../testdata/phase4)
 (cd scripts && ../venv/bin/python gen_phase5.py --out ../testdata/phase5)   # needs ortools
+(cd scripts && ../venv/bin/python gen_phase6.py --out ../testdata/phase6)   # needs filterpy
 ```
 
 Output is deterministic for a given Stone Soup version, which each file records. A failure message names the scenario, step, field and index with both values, so you can see exactly where Go and Stone Soup part ways.
