@@ -64,14 +64,62 @@ func TestNewDetection(t *testing.T) {
 	}
 }
 
-func TestTrack(t *testing.T) {
-	var tr Track
-	a := GaussianState{Mean: mat.NewVecDense(1, []float64{1})}
-	b := GaussianState{Mean: mat.NewVecDense(1, []float64{2})}
-	tr.Append(a)
-	tr.Append(b)
-	if len(tr.States) != 2 || tr.Last().Mean.AtVec(0) != 2 {
-		t.Errorf("track history wrong: %+v", tr)
+func TestTrackCounters(t *testing.T) {
+	at := func(sec int) time.Time { return time.Date(2026, 1, 1, 0, 0, sec, 0, time.UTC) }
+	gs := func(sec int) GaussianState {
+		return GaussianState{Mean: mat.NewVecDense(1, []float64{float64(sec)}), Time: at(sec)}
+	}
+
+	tr := NewTrack("a", gs(0), true)
+	if tr.NumUpdates() != 1 || tr.StepsSinceUpdate() != 0 {
+		t.Fatalf("after first update: updates=%d steps=%d", tr.NumUpdates(), tr.StepsSinceUpdate())
+	}
+	tr.Append(gs(1), false)
+	tr.Append(gs(1), false) // same timestamp: not a new step
+	tr.Append(gs(2), false)
+	if got := tr.StepsSinceUpdate(); got != 2 {
+		t.Errorf("StepsSinceUpdate = %d, want 2 (distinct timestamps 1 and 2)", got)
+	}
+	if last, ok := tr.LastUpdate(); !ok || !last.Equal(at(0)) {
+		t.Errorf("LastUpdate = %v, %v", last, ok)
+	}
+	tr.Append(gs(3), true)
+	if tr.StepsSinceUpdate() != 0 || tr.NumUpdates() != 2 || tr.Last().Mean.AtVec(0) != 3 {
+		t.Errorf("after update: steps=%d updates=%d", tr.StepsSinceUpdate(), tr.NumUpdates())
+	}
+	if !tr.WasUpdated(0) || tr.WasUpdated(1) || !tr.WasUpdated(tr.Len()-1) {
+		t.Error("WasUpdated flags wrong")
+	}
+
+	// A track that was never updated has no LastUpdate.
+	var never Track
+	never.Append(gs(0), false)
+	if _, ok := never.LastUpdate(); ok || never.NumUpdates() != 0 {
+		t.Error("never-updated track reports an update")
+	}
+}
+
+// Trimming the history must not disturb the counters the deleters rely on.
+func TestTrackMaxHistoryKeepsCounters(t *testing.T) {
+	at := func(sec int) time.Time { return time.Date(2026, 1, 1, 0, 0, sec, 0, time.UTC) }
+	tr := &Track{ID: "x", MaxHistory: 3}
+	for i := 0; i < 10; i++ {
+		tr.Append(GaussianState{Mean: mat.NewVecDense(1, []float64{float64(i)}), Time: at(i)}, i == 4)
+	}
+	if tr.Len() != 3 {
+		t.Fatalf("history length %d, want 3", tr.Len())
+	}
+	if tr.Last().Mean.AtVec(0) != 9 || tr.States[0].Mean.AtVec(0) != 7 {
+		t.Errorf("wrong states kept: %v … %v", tr.States[0].Mean, tr.Last().Mean)
+	}
+	if tr.NumUpdates() != 1 || tr.StepsSinceUpdate() != 5 {
+		t.Errorf("updates=%d steps=%d, want 1 and 5 although the update was trimmed", tr.NumUpdates(), tr.StepsSinceUpdate())
+	}
+	if last, ok := tr.LastUpdate(); !ok || !last.Equal(at(4)) {
+		t.Errorf("LastUpdate = %v, %v, want t=4", last, ok)
+	}
+	if tr.WasUpdated(0) || tr.WasUpdated(2) {
+		t.Error("flags not trimmed alongside the states")
 	}
 }
 

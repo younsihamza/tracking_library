@@ -110,6 +110,9 @@ func NewUnscentedKalmanUpdater(m models.MeasurementModel, params UKFParams) (*Un
 	return &UnscentedKalmanUpdater{model: m, params: params}, nil
 }
 
+// DefaultModel implements Updater.
+func (u *UnscentedKalmanUpdater) DefaultModel() models.MeasurementModel { return u.model }
+
 func (u *UnscentedKalmanUpdater) resolve(m models.MeasurementModel) models.MeasurementModel {
 	if m != nil {
 		return m

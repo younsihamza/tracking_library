@@ -90,3 +90,21 @@ func (m *LinearGaussian) Residual(z, zPred mat.Vector) *mat.VecDense {
 	out.SubVec(z, zPred)
 	return &out
 }
+
+var _ Invertible = (*LinearGaussian)(nil)
+
+// Mapping implements Invertible. The result is a copy.
+func (m *LinearGaussian) Mapping() []int { return append([]int(nil), m.mapping...) }
+
+// InverseFunction implements Invertible: the observed state components are set
+// to the measurement and the rest are zero.
+func (m *LinearGaussian) InverseFunction(z mat.Vector) *mat.VecDense {
+	if z.Len() != len(m.mapping) {
+		panic(fmt.Sprintf("models: linear Gaussian inverse expects a measurement of length %d, got %d", len(m.mapping), z.Len()))
+	}
+	out := mat.NewVecDense(m.ndimState, nil)
+	for i, idx := range m.mapping {
+		out.SetVec(idx, z.AtVec(i))
+	}
+	return out
+}

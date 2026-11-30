@@ -47,3 +47,16 @@ type AngularMeasurement interface {
 	// AngleIndices lists the indices of angular components in the output.
 	AngleIndices() []int
 }
+
+// Invertible is implemented by measurement models that can reconstruct the
+// state components they observe from a measurement, which lets an initiator
+// start a track from a single detection (Stone Soup's LinearModel and
+// ReversibleModel).
+type Invertible interface {
+	MeasurementModel
+	// InverseFunction returns a state vector in which the observed components
+	// are filled from z and every other component is zero.
+	InverseFunction(z mat.Vector) *mat.VecDense
+	// Mapping lists the state indices the measurement observes.
+	Mapping() []int
+}

@@ -104,7 +104,9 @@ func NewDetection(z mat.Vector, t time.Time, model models.MeasurementModel) (Det
 }
 
 // Hypothesis pairs a prediction with a candidate detection. Detection is nil
-// for the missed-detection hypothesis.
+// for the missed-detection hypothesis. When non-nil it points at the detection
+// in the slice the hypothesis was generated from, which is how association
+// recognises that two hypotheses compete for the same detection.
 type Hypothesis struct {
 	Prediction GaussianState
 	Detection  *Detection
@@ -112,14 +114,83 @@ type Hypothesis struct {
 	Distance   float64
 }
 
-// Track is an identified history of estimates, oldest first.
+// Missed reports whether this is the missed-detection hypothesis.
+func (h Hypothesis) Missed() bool { return h.Detection == nil }
+
+// Track is an identified history of estimates, oldest first. Each estimate is
+// either an update (a detection was folded in) or a prediction only (the
+// target went undetected that step).
+//
+// The counters the deleters need (updates so far, steps since the last
+// update, time of the last update) are maintained incrementally by Append, so
+// they stay correct when old history is trimmed. Set MaxHistory to bound
+// memory in a long-running service; the zero value keeps everything.
 type Track struct {
-	ID     string
-	States []GaussianState
+	ID         string
+	States     []GaussianState
+	MaxHistory int // keep at most this many States; 0 means unlimited
+
+	updated    []bool // updated[i] reports whether States[i] was an update
+	numStates  int    // every Append ever, including trimmed history
+	numUpdates int
+	hasUpdate  bool
+	lastUpdate time.Time
+	stepsSince int // distinct timestamps since the last update (see StepsSinceUpdate)
 }
 
-// Append adds an estimate to the history.
-func (t *Track) Append(s GaussianState) { t.States = append(t.States, s) }
+// NewTrack returns a track whose first estimate is s. updated says whether s
+// came from a detection, as it does when a track is initiated from one.
+func NewTrack(id string, s GaussianState, updated bool) *Track {
+	t := &Track{ID: id}
+	t.Append(s, updated)
+	return t
+}
+
+// Append adds an estimate to the history. Pass updated=true for a posterior
+// that incorporated a detection and false for a prediction-only step.
+func (t *Track) Append(s GaussianState, updated bool) {
+	t.numStates++
+	if updated {
+		t.numUpdates++
+		t.hasUpdate = true
+		t.lastUpdate = s.Time
+		t.stepsSince = 0
+	} else if len(t.States) == 0 || !s.Time.Equal(t.States[len(t.States)-1].Time) {
+		// Only a new timestamp counts as a step, as in Stone Soup's deleter.
+		t.stepsSince++
+	}
+	t.States = append(t.States, s)
+	t.updated = append(t.updated, updated)
+	if t.MaxHistory > 0 && len(t.States) > t.MaxHistory {
+		drop := len(t.States) - t.MaxHistory
+		t.States = append([]GaussianState(nil), t.States[drop:]...)
+		t.updated = append([]bool(nil), t.updated[drop:]...)
+	}
+}
+
+// Len is the number of estimates currently in the history.
+func (t *Track) Len() int { return len(t.States) }
 
 // Last returns the most recent estimate. It panics on an empty track.
 func (t *Track) Last() GaussianState { return t.States[len(t.States)-1] }
+
+// WasUpdated reports whether States[i] was an update.
+func (t *Track) WasUpdated(i int) bool { return t.updated[i] }
+
+// NumStates is the number of estimates ever appended, including any trimmed
+// from the history.
+func (t *Track) NumStates() int { return t.numStates }
+
+// NumUpdates is the number of updates the track has ever received, including
+// any trimmed from the history.
+func (t *Track) NumUpdates() int { return t.numUpdates }
+
+// LastUpdate returns the time of the most recent update; ok is false if the
+// track has never been updated.
+func (t *Track) LastUpdate() (at time.Time, ok bool) { return t.lastUpdate, t.hasUpdate }
+
+// StepsSinceUpdate counts the distinct timestamps in the track since its last
+// update, exclusive of the update itself, so it is 0 right after an update. For
+// a track that has never been updated it is the number of distinct timestamps in
+// its history.
+func (t *Track) StepsSinceUpdate() int { return t.stepsSince }

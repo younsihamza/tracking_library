@@ -1,0 +1,291 @@
+// Package tracker ties the pieces together into a tracking loop: it predicts
+// tracks to the scan time, associates detections to them, updates or coasts
+// each track, deletes the ones that have gone stale, and starts new tracks from
+// detections nobody claimed.
+//
+// Unlike Stone Soup's trackers, which pull detections from an iterator, these
+// are driven by calling Step once per scan, so the caller (typically a service
+// reading from a queue or stream) owns the loop.
+package tracker
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/younsihamza/tracking_library/association"
+	"github.com/younsihamza/tracking_library/filter"
+	"github.com/younsihamza/tracking_library/lifecycle"
+	"github.com/younsihamza/tracking_library/state"
+)
+
+// ErrOutOfOrder is returned by Step when the scan time is earlier than the
+// previous scan's. Filters can only move forward in time; predicting backwards
+// would silently produce a covariance with negative variances.
+var ErrOutOfOrder = errors.New("tracker: scan time is earlier than the previous scan")
+
+// Config assembles a tracker from its parts. Associator, Updater, Initiator and
+// Deleter are required.
+type Config struct {
+	// Associator pairs tracks with detections. Its hypothesiser holds the
+	// predictor and the gate.
+	Associator association.DataAssociator
+	// Updater folds a detection into a track's prediction.
+	Updater filter.Updater
+	// Initiator starts tracks from detections no track claimed. A
+	// lifecycle.MultiMeasurementInitiator confirms tracks before releasing them,
+	// which keeps clutter from becoming tracks.
+	Initiator lifecycle.Initiator
+	// Deleter removes tracks that have gone stale or grown too uncertain.
+	Deleter lifecycle.Deleter
+
+	// MaxHistory bounds how many estimates each track keeps (0 = all). Set it in
+	// a long-running service, where unbounded history is a memory leak.
+	MaxHistory int
+	// NewID makes IDs for new tracks. The default numbers them T1, T2, …
+	NewID func() string
+
+	// OnDelete, if set, is called with each track as it is deleted.
+	OnDelete func(*state.Track)
+	// OnError, if set, is called for problems that do not stop the scan: an
+	// update the filter refused, in which case the track coasts on its
+	// prediction for that scan. Without it these are silent, so a service should
+	// set it, at least to log and count them.
+	OnError func(*state.Track, error)
+}
+
+func (c *Config) validate() error {
+	switch {
+	case c.Associator == nil:
+		return errors.New("tracker: nil associator")
+	case c.Updater == nil:
+		return errors.New("tracker: nil updater")
+	case c.Initiator == nil:
+		return errors.New("tracker: nil initiator")
+	case c.Deleter == nil:
+		return errors.New("tracker: nil deleter")
+	case c.MaxHistory < 0:
+		return fmt.Errorf("tracker: negative MaxHistory %d", c.MaxHistory)
+	}
+	return nil
+}
+
+// base holds what both trackers share.
+type base struct {
+	cfg    Config
+	nextID int
+	last   time.Time
+	seen   bool
+}
+
+func (b *base) newID() string {
+	if b.cfg.NewID != nil {
+		return b.cfg.NewID()
+	}
+	b.nextID++
+	return fmt.Sprintf("T%d", b.nextID)
+}
+
+// check validates a scan: forward in time, and every detection stamped now.
+func (b *base) check(now time.Time, dets []state.Detection) error {
+	if b.seen && now.Before(b.last) {
+		return fmt.Errorf("%w (%s before %s)", ErrOutOfOrder, now.Format(time.RFC3339Nano), b.last.Format(time.RFC3339Nano))
+	}
+	for i := range dets {
+		if !dets[i].Time.Equal(now) {
+			return fmt.Errorf("tracker: detection %d is stamped %s but the scan is at %s; every detection of a scan must carry the scan time",
+				i, dets[i].Time.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+		}
+		if dets[i].Z == nil {
+			return fmt.Errorf("tracker: detection %d has no measurement", i)
+		}
+	}
+	return nil
+}
+
+func (b *base) adopt(tr *state.Track) {
+	tr.ID = b.newID()
+	tr.MaxHistory = b.cfg.MaxHistory
+}
+
+// advance applies one association: update the track, or coast on the
+// prediction. It reports whether a detection was used.
+func (b *base) advance(a association.Association) (used bool) {
+	h := a.Hypothesis
+	if !h.Missed() {
+		post, err := b.cfg.Updater.Update(h.Prediction, *h.Detection)
+		if err == nil {
+			a.Track.Append(post, true)
+			return true
+		}
+		if b.cfg.OnError != nil {
+			b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", err))
+		}
+	}
+	a.Track.Append(h.Prediction, false)
+	return false
+}
+
+// MultiTarget tracks any number of targets. It is not safe for concurrent use;
+// call Step from one goroutine at a time (or guard it with a mutex).
+type MultiTarget struct {
+	base
+	tracks []*state.Track
+}
+
+// NewMultiTarget returns a tracker with no tracks.
+func NewMultiTarget(cfg Config) (*MultiTarget, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &MultiTarget{base: base{cfg: cfg}}, nil
+}
+
+// Tracks returns the current tracks. The slice is a copy; the tracks are live.
+func (m *MultiTarget) Tracks() []*state.Track { return append([]*state.Track(nil), m.tracks...) }
+
+// Step processes one scan: the detections made at time now. It returns the
+// tracks that exist afterwards. Every detection must be stamped now, and now
+// must not be earlier than the previous scan's; an empty scan is valid and
+// makes every track coast.
+//
+// The order is Stone Soup's: associate, update or coast, delete, then start new
+// tracks from the detections no existing track used. A track therefore gets one
+// more chance to be updated on the scan on which it would be deleted.
+func (m *MultiTarget) Step(now time.Time, dets []state.Detection) ([]*state.Track, error) {
+	if err := m.check(now, dets); err != nil {
+		return nil, err
+	}
+
+	used := make([]bool, len(dets))
+	if len(m.tracks) > 0 {
+		assocs, err := m.cfg.Associator.Associate(m.tracks, dets, now)
+		if err != nil {
+			return nil, fmt.Errorf("tracker: association: %w", err)
+		}
+		for _, a := range assocs {
+			if m.advance(a) {
+				used[detIndex(dets, a.Hypothesis.Detection)] = true
+			}
+		}
+	}
+
+	kept := m.tracks[:0]
+	for _, tr := range m.tracks {
+		if m.cfg.Deleter.ShouldDelete(tr, now) {
+			if m.cfg.OnDelete != nil {
+				m.cfg.OnDelete(tr)
+			}
+			continue
+		}
+		kept = append(kept, tr)
+	}
+	m.tracks = kept
+
+	var unclaimed []state.Detection
+	for i := range dets {
+		if !used[i] {
+			unclaimed = append(unclaimed, dets[i])
+		}
+	}
+	fresh, err := m.cfg.Initiator.Initiate(unclaimed, now)
+	if err != nil {
+		return nil, fmt.Errorf("tracker: initiation: %w", err)
+	}
+	for _, tr := range fresh {
+		m.adopt(tr)
+		m.tracks = append(m.tracks, tr)
+	}
+
+	m.last, m.seen = now, true
+	return m.Tracks(), nil
+}
+
+// SingleTarget follows at most one target, as Stone Soup's SingleTargetTracker
+// does. While it has a track it only updates it; unclaimed detections are
+// ignored. When it has no track (at the start, or after the track is deleted) it
+// asks the initiator, with all the scan's detections, and adopts the best track
+// it returns: the one with the most updates, then the smallest covariance
+// trace, then the first. (Stone Soup takes an arbitrary one, from a set.) The
+// other candidates are discarded.
+type SingleTarget struct {
+	base
+	track *state.Track
+}
+
+// NewSingleTarget returns a tracker with no track.
+func NewSingleTarget(cfg Config) (*SingleTarget, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &SingleTarget{base: base{cfg: cfg}}, nil
+}
+
+// Track returns the current track, or nil.
+func (s *SingleTarget) Track() *state.Track { return s.track }
+
+// Step processes one scan; see MultiTarget.Step for the contract. It returns the
+// tracked target (a slice of length 0 or 1).
+func (s *SingleTarget) Step(now time.Time, dets []state.Detection) ([]*state.Track, error) {
+	if err := s.check(now, dets); err != nil {
+		return nil, err
+	}
+	if s.track != nil {
+		assocs, err := s.cfg.Associator.Associate([]*state.Track{s.track}, dets, now)
+		if err != nil {
+			return nil, fmt.Errorf("tracker: association: %w", err)
+		}
+		s.advance(assocs[0])
+	}
+	if s.track != nil && s.cfg.Deleter.ShouldDelete(s.track, now) {
+		if s.cfg.OnDelete != nil {
+			s.cfg.OnDelete(s.track)
+		}
+		s.track = nil
+	}
+	if s.track == nil {
+		fresh, err := s.cfg.Initiator.Initiate(dets, now)
+		if err != nil {
+			return nil, fmt.Errorf("tracker: initiation: %w", err)
+		}
+		if best := bestTrack(fresh); best != nil {
+			s.adopt(best)
+			s.track = best
+		}
+	}
+	s.last, s.seen = now, true
+	if s.track == nil {
+		return nil, nil
+	}
+	return []*state.Track{s.track}, nil
+}
+
+// detIndex returns the index of the element of dets that p points at.
+func detIndex(dets []state.Detection, p *state.Detection) int {
+	for i := range dets {
+		if p == &dets[i] {
+			return i
+		}
+	}
+	panic("tracker: hypothesis does not point into the detection slice")
+}
+
+// bestTrack picks the candidate a single-target tracker should adopt: most
+// updates, then smallest covariance trace, then earliest. It returns nil for no
+// candidates.
+func bestTrack(tracks []*state.Track) *state.Track {
+	var best *state.Track
+	var bestTrace float64
+	for _, tr := range tracks {
+		cov := tr.Last().Covar
+		var trace float64
+		for i := 0; i < cov.SymmetricDim(); i++ {
+			trace += cov.At(i, i)
+		}
+		if best == nil || tr.NumUpdates() > best.NumUpdates() ||
+			(tr.NumUpdates() == best.NumUpdates() && trace < bestTrace) {
+			best, bestTrace = tr, trace
+		}
+	}
+	return best
+}

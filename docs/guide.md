@@ -1,6 +1,6 @@
 # User guide
 
-How to use `tracking-library`, a Go library for state estimation and target tracking (Kalman, extended Kalman and unscented Kalman filters) that follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup).
+How to use `tracking-library`, a Go library for state estimation and target tracking (Kalman, extended Kalman and unscented Kalman filters, data association, track management and a tracker loop) that follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup).
 
 **Contents**
 
@@ -10,31 +10,32 @@ How to use `tracking-library`, a Go library for state estimation and target trac
 4. [Quickstart: track a moving target](#4-quickstart-track-a-moving-target)
 5. [Models](#5-models)
 6. [Filters](#6-filters)
-7. [Using the library in a service](#7-using-the-library-in-a-service)
-8. [Starting a track and gating detections](#8-starting-a-track-and-gating-detections)
-9. [Tuning and diagnosing a filter](#9-tuning-and-diagnosing-a-filter)
-10. [Errors, panics and silent traps](#10-errors-panics-and-silent-traps)
-11. [How it compares with Stone Soup](#11-how-it-compares-with-stone-soup)
-12. [Developing the library](#12-developing-the-library)
+7. [Using a single filter in a service](#7-using-a-single-filter-in-a-service)
+8. [Association, gating and track initiation](#8-association-gating-and-track-initiation)
+9. [The tracker](#9-the-tracker)
+10. [Simulating data](#10-simulating-data)
+11. [Tuning and diagnosing a filter](#11-tuning-and-diagnosing-a-filter)
+12. [Errors, panics and silent traps](#12-errors-panics-and-silent-traps)
+13. [How it compares with Stone Soup](#13-how-it-compares-with-stone-soup)
+14. [Developing the library](#14-developing-the-library)
 
 ---
 
 ## 1. What it does, and what it does not (yet)
 
-You give the library a motion model (how the target moves), a measurement model (what the sensor reports) and a stream of detections. It maintains a **Gaussian estimate**: a best guess of the target's state and a covariance matrix saying how unsure that guess is.
+You give the library a motion model (how targets move), a measurement model (what the sensor reports) and a stream of detections. It maintains **Gaussian estimates**: a best guess of each target's state and a covariance matrix saying how unsure that guess is. With a tracker on top it also decides which detection belongs to which target, starts tracks and drops stale ones.
 
 | Available now | Not implemented yet |
 |---|---|
-| Linear Kalman filter | Data association (nearest neighbour, GNN, JPDA) |
-| Extended Kalman filter (EKF) | Track initiation and deletion |
-| Unscented Kalman filter (UKF) | The multi-target tracker loop |
-| Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | Simulators and metrics (OSPA/GOSPA) |
-| Linear position/velocity sensors; 2D bearing-range sensor | Smoothers, IMM, particle filter |
-| Measurement prediction (ẑ, S, cross-covariance) for gating | 3D elevation/bearing/range, sensor rotation |
+| Linear Kalman, extended (EKF) and unscented (UKF) filters | Optimal assignment (global nearest neighbour), PDA/JPDA |
+| Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | Tracking metrics (OSPA/GOSPA) |
+| Linear sensors; 2D bearing-range sensor | Smoothers, IMM, particle filter |
+| Measures (Mahalanobis, Euclidean), gating, hypotheses, nearest-neighbour association | 3D elevation/bearing/range, sensor rotation |
+| Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | Nonlinear motion models |
+| Single- and multi-target tracker loops | A logging interface |
+| Seeded simulators for ground truth, detections and clutter | |
 
-The library is at `v0.x`: the API may still change. A `state.Track` type exists but nothing builds tracks for you yet; the building blocks in sections 7 and 8 are what you use today.
-
-Everything below is **single-target filtering**: one filter instance's worth of state per target, which you manage.
+The library is at `v0.x`: the API may still change.
 
 ## 2. Install
 
@@ -51,8 +52,12 @@ Packages you will import:
 | Package | Contains |
 |---|---|
 | `models` | Motion models and sensor models |
-| `state` | `GaussianState`, `Detection`, `MeasurementPrediction`, `Track` |
+| `state` | `GaussianState`, `Detection`, `MeasurementPrediction`, `Hypothesis`, `Track` |
 | `filter` | Kalman, extended and unscented predictors and updaters |
+| `association` | Measures, gates, hypothesiser, nearest-neighbour associator |
+| `lifecycle` | Track initiators and deleters |
+| `tracker` | The multi- and single-target tracking loops |
+| `simulate` | Ground truth, detections and clutter for tests and demos |
 
 ## 3. Core ideas in five minutes
 
@@ -73,7 +78,7 @@ If no detection arrives, just predict (this is called coasting).
 
 **Matrices are gonum.** Means are `*mat.VecDense`, covariances are `*mat.SymDense` (symmetry is part of the type).
 
-**Errors where input can be wrong, panics where it is a programming mistake.** Details in [section 10](#10-errors-panics-and-silent-traps).
+**Errors where input can be wrong, panics where it is a programming mistake.** Details in [section 12](#12-errors-panics-and-silent-traps).
 
 ## 4. Quickstart: track a moving target
 
@@ -136,7 +141,7 @@ Each is a **one-axis** model. Build one per axis and join them with `models.NewC
 
 `q` is the *continuous white-noise diffusion coefficient* (Stone Soup's `noise_diff_coeff`), not a variance of one step. The noise added over an interval `dt` is built from `q` and `dt` together, so the same `q` works for any update rate, including irregular ones.
 
-**Choosing `q` for constant velocity.** The velocity's variance grows by `q·dt`. If the target's speed can plausibly change by about `Δv` over `T` seconds, then `q ≈ Δv² / T`. For example, a vehicle whose speed may change by 3 m/s within 10 s gives `q ≈ 0.9`. Too small and the filter becomes overconfident and lags behind manoeuvres; too large and it trusts the sensor too much and is noisy. [Section 9](#9-tuning-and-diagnosing-a-filter) shows how to check.
+**Choosing `q` for constant velocity.** The velocity's variance grows by `q·dt`. If the target's speed can plausibly change by about `Δv` over `T` seconds, then `q ≈ Δv² / T`. For example, a vehicle whose speed may change by 3 m/s within 10 s gives `q ≈ 0.9`. Too small and the filter becomes overconfident and lags behind manoeuvres; too large and it trusts the sensor too much and is noisy. [Section 11](#11-tuning-and-diagnosing-a-filter) shows how to check.
 
 **Combined state layouts**
 
@@ -231,7 +236,7 @@ ukfU, err := filter.NewUnscentedKalmanUpdater(sensor, params)
 - `Alpha` (in `(0, 1]`) sets how far the sigma points spread; `Beta = 2` is optimal for Gaussian uncertainty; `Kappa` is a secondary scale.
 - Stone Soup's defaults are `Alpha 0.5, Beta 2, Kappa 3−n` where `n` is the state dimension. They depend on `n`, which is why this library makes you write them down. Pass the same numbers to get the same results as Stone Soup.
 - The constructor rejects values for which `Alpha²·(n+Kappa)` is not positive.
-- Small `Alpha` (for example 0.3) gives negative sigma-point weights. That is legitimate, but after a long gap with large uncertainty it can produce an innovation covariance that is not positive definite, and `Update` then returns an error (see [section 10](#10-errors-panics-and-silent-traps)).
+- Small `Alpha` (for example 0.3) gives negative sigma-point weights. That is legitimate, but after a long gap with large uncertainty it can produce an innovation covariance that is not positive definite, and `Update` then returns an error (see [section 12](#12-errors-panics-and-silent-traps)).
 
 ### 6.2 What the posterior's time is
 
@@ -239,9 +244,11 @@ ukfU, err := filter.NewUnscentedKalmanUpdater(sensor, params)
 
 ### 6.3 Predicting the measurement
 
-`updater.PredictMeasurement(prediction, model)` returns what the sensor *should* report if the filter is right: the expected measurement `Mean`, the innovation covariance `Covar` (S) and the state-measurement `CrossCovar`. Pass `nil` as the model to use the updater's own. This is what gating and association are built on ([section 8](#8-starting-a-track-and-gating-detections)).
+`updater.PredictMeasurement(prediction, model)` returns what the sensor *should* report if the filter is right: the expected measurement `Mean`, the innovation covariance `Covar` (S) and the state-measurement `CrossCovar`. Pass `nil` as the model to use the updater's own. This is what gating and association are built on ([section 8](#8-association-gating-and-track-initiation)).
 
-## 7. Using the library in a service
+## 7. Using a single filter in a service
+
+This section is about driving one filter by hand. If you track several targets, or have clutter, use the tracker ([section 9](#9-the-tracker)) instead.
 
 The library does predict and update. **Everything around them is your policy**: ordering, gaps, failures. Runnable: [`examples/stream`](../examples/stream/main.go), which wraps one target in a small `Tracker` type and feeds it a scripted stream from two sensors:
 
@@ -291,51 +298,165 @@ func (t *Tracker) Process(det state.Detection) error {
 
 **Cost.** Measured on a laptop-class CPU, one 4-state step takes about 1.5 µs to predict and 3.3 µs to update for the Kalman and extended filters, and about 7 µs each for the unscented filter. The UKF allocates more (about 130–180 allocations per call). Nothing has been optimised yet.
 
-## 8. Starting a track and gating detections
+## 8. Association, gating and track initiation
 
-Association is not implemented yet, but its two building blocks work today. Runnable: [`examples/gating`](../examples/gating/main.go).
+With several targets and clutter in a scan, something must decide which detection belongs to which track, and when a detection starts a new one. The `association` and `lifecycle` packages do that, built from the pieces below. Runnable: [`examples/gating`](../examples/gating/main.go).
 
-### Starting from one measurement
+### 8.1 Starting a track from one measurement
 
-A single bearing-range measurement gives a position but no velocity. Convert it to Cartesian, propagate its noise through the conversion's Jacobian, and give velocity a wide prior based on the fastest target you expect:
+An *initiator* turns a detection into a track. `lifecycle.NewSimpleMeasurementInitiator` inverts the sensor model: position comes from the measurement, and everything the sensor does not observe (velocity) comes from a prior you supply.
 
 ```go
-est := initFromBearingRange(first, sensorPos, sigmaB, sigmaR, 15 /* max speed m/s */, t0)
+// Velocity is unknown: centre it on zero with a wide spread (here ±7.5 m/s).
+// The prior's entries for the observed components (position) are ignored.
+prior, err := state.NewGaussianState(mat.NewVecDense(4, nil),
+    mat.NewSymDense(4, []float64{0, 0, 0, 0, 0, 56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 56}), t0)
+initiator, err := lifecycle.NewSimpleMeasurementInitiator(prior, radar, false, 0)
+
+tracks, err := initiator.Initiate([]state.Detection{first}, t0)
 // initial estimate: x=40.0 y=30.0, position ±(1.6, 1.2) m, velocity ±7.5 m/s
 ```
 
-(`initFromBearingRange` is in the example; it is about twenty lines.) A prior that is too confident makes a new track slow to correct its first mistakes; when in doubt, make it wider.
+The position uncertainty is the measurement noise mapped into x–y space, so a bearing-range detection gives an elongated uncertainty ellipse, as it should. A prior that is too confident makes a new track slow to correct its first mistakes; when in doubt, make velocity uncertainty wider.
 
-### Gating
+| Initiator | What it does | Use it |
+|---|---|---|
+| `SimpleMeasurementInitiator` | One track per detection, built by inverting the sensor model. Works for any model that implements `models.Invertible` (`LinearGaussian` and `BearingRange` do). | To start tracks from any sensor. |
+| `SinglePointInitiator` | One track per detection, by running a normal filter update on a fixed prior. | When you already have a sensible prior mean and covariance. With a bearing-range sensor the prior mean must not be at the sensor. |
+| `MultiMeasurementInitiator` | Wraps one of the above. New tracks are *tentative*; one is released only after it has gathered a minimum number of detections. Tentative tracks that stop matching are dropped. | **In a real tracker.** The first two start a track from every detection, clutter included; this is the one that keeps clutter from becoming tracks. |
 
-A detection is plausible for a track when its **squared** Mahalanobis distance is below a chi-square threshold. Compare `d²`, never `d`, with the threshold:
+### 8.2 Gating and hypotheses
+
+A *hypothesiser* lists, for one track, which detections could plausibly be its next measurement, best first, plus the option that the target was missed.
 
 ```go
-mp := updater.PredictMeasurement(pred, nil)
-gate := distuv.ChiSquared{K: 2}.Quantile(0.99) // K = measurement dimension
+gate := association.MahalanobisGate(2, 0.99) // 2 = measurement dimension
+hyp, err := association.NewDistanceHypothesiser(predictor, updater,
+    association.Mahalanobis{}, gate, false)
 
-var chol mat.Cholesky
-chol.Factorize(mp.Covar)
-nu := radar.Residual(mat.NewVecDense(2, z), mp.Mean) // wraps the bearing difference
-var sol mat.VecDense
-chol.SolveVecTo(&sol, nu)
-d2 := mat.Dot(nu, &sol) // νᵀ S⁻¹ ν;  accept if d2 <= gate
+hyps, err := hyp.Hypothesise(track, dets, now) // best (smallest distance) first
 ```
 
-Always use the **model's `Residual`**, not a plain subtraction, so bearing differences wrap correctly:
+For each detection it predicts the track to the detection's time, predicts the measurement, and scores the detection with a **measure**. A detection is a candidate only if its distance is strictly below the gate. The missed-detection hypothesis is always present and sits at the gate distance, so it ranks after every gated detection. Output of the example (`includeAll` was set so the rejected detections are shown):
 
 ```
-  target (small error)                         d²=    0.02  (gate 9.21)  accept
-  clutter 20 m away                            d²=   12.40  (gate 9.21)  REJECT
-  far side of the sensor (bearing -3.1 rad)    d²=  285.04  (gate 9.21)  REJECT
+gate: Mahalanobis distance below 3.03 (99%)
+  target (small error)       distance  0.15  accept
+  target (larger error)      distance  0.47  accept
+  missed detection           distance  3.03  <- the gate; a track with no better candidate coasts
+  clutter 20 m away          distance  3.53  REJECT
+  far side of the sensor     distance 16.92  REJECT
 ```
+
+| Measure | Value | Notes |
+|---|---|---|
+| `Mahalanobis` | `sqrt(νᵀ S⁻¹ ν)` | The standard choice; accounts for the track's uncertainty and for the sensor's noise. Gate with `MahalanobisGate`. |
+| `SquaredMahalanobis` | `νᵀ S⁻¹ ν` | Compare directly with chi-square quantiles; gate with `SquaredMahalanobisGate`. |
+| `Euclidean` | `‖ν‖` | Ignores uncertainty and mixes units (radians and metres for a bearing-range sensor), so use it only when every component has the same unit. |
+
+Here `ν` is the innovation, computed with the model's `Residual`, so bearing differences wrap across ±π.
+
+**Gate units are the classic trap.** The chi-square quantile applies to the *squared* distance. `MahalanobisGate` already takes the square root, so it pairs with `Mahalanobis`; `SquaredMahalanobisGate` pairs with `SquaredMahalanobis`. Mixing them gates at the wrong probability: for 2 dimensions and 99% the quantile is 9.21 but the matching distance is 3.03.
 
 | Gate probability | 2 dof | 3 dof | 4 dof |
 |---|---|---|---|
-| 95% | 5.99 | 7.81 | 9.49 |
-| 99% | 9.21 | 11.34 | 13.28 |
+| 95%: squared / distance | 5.99 / 2.45 | 7.81 / 2.80 | 9.49 / 3.08 |
+| 99%: squared / distance | 9.21 / 3.03 | 11.34 / 3.37 | 13.28 / 3.64 |
 
-## 9. Tuning and diagnosing a filter
+A gate of `math.Inf(1)` disables gating. The hypotheses reference the elements of the `dets` slice you pass, so keep that slice unchanged while you use them.
+
+### 8.3 Choosing: nearest neighbour
+
+`association.NewNearestNeighbour(hypothesiser)` picks one hypothesis per track. It is **greedy and global**: it repeatedly takes the single best (track, detection) pair across all tracks, removes that detection from consideration, and continues until every track has a hypothesis. A track whose candidates were all taken falls back to its missed-detection hypothesis. Ties go to the earlier track, so results are reproducible.
+
+```go
+chosen, err := nn.Associate(tracks, dets, now) // one entry per track, in the same order
+```
+
+Greedy is not optimal: two close tracks can steal each other's best detection, and the test suite pins an example of exactly that. Global nearest neighbour with optimal assignment is planned for a later phase.
+
+### 8.4 Deleting tracks
+
+A *deleter* decides when a track is no longer worth keeping.
+
+| Deleter | Deletes a track when | Notes |
+|---|---|---|
+| `NewStepsSinceUpdateDeleter(n)` | it has gone `n` time steps without a detection | A step is a distinct timestamp. |
+| `NewTimeSinceUpdateDeleter(d)` | its last update is more than `d` ago | Strictly greater; exactly `d` keeps it. A track never updated is deleted. |
+| `NewCovarianceDeleter(threshold, mapping)` | the sum of the chosen diagonal entries of its covariance exceeds `threshold` | Pass `{0, 2}` to sum only the position variances of `[x, vx, y, vy]`. |
+
+## 9. The tracker
+
+`tracker.NewMultiTarget` ties everything into the loop you would otherwise write yourself. Runnable: [`examples/tracker`](../examples/tracker/main.go).
+
+```go
+trk, err := tracker.NewMultiTarget(tracker.Config{
+    Associator: nearestNeighbour, // pairs tracks with detections
+    Updater:    updater,
+    Initiator:  multiMeasurementInitiator, // confirms tracks before releasing them
+    Deleter:    deleter,
+    MaxHistory: 100, // bound memory per track in a long-running service
+    OnDelete:   func(tr *state.Track) { /* a track was dropped */ },
+    OnError:    func(tr *state.Track, err error) { /* an update was refused */ },
+})
+
+tracks, err := trk.Step(scanTime, detections) // once per scan
+```
+
+`Step` does what Stone Soup's tracker does, in the same order:
+
+1. **Associate** the detections with the existing tracks.
+2. **Update** each track that got a detection, or **coast** it (a prediction-only estimate) if not.
+3. **Delete** tracks the deleter rejects. A track is updated before the deleter looks at it, so a detection arriving on the scan where a track would otherwise be deleted saves it.
+4. **Initiate** new tracks from the detections no track used.
+
+New tracks get IDs `T1`, `T2`, …, never reused (or supply `NewID`). Output of the example, with two simulated targets, clutter and a 90% detection rate; the second target leaves coverage at scan 30:
+
+```
+scan 30: 4 detections -> 2 tracks
+    T1  at ( -14.8,    0.6)  26 updates  nearest truth A, 0.6 m away
+    T2  at ( -13.7,   -6.1)  26 updates  nearest truth B, 2.1 m away
+scan 35: 3 detections -> 2 tracks
+    T1  at (  -7.2,    6.3)  30 updates  nearest truth A, 1.7 m away
+    T2  at ( -23.4,  -15.3)  26 updates  nearest truth B, 4.3 m away
+    ↳ T2 deleted after 26 updates
+scan 40: 3 detections -> 1 tracks
+    T1  at (  -1.1,   15.6)  34 updates  nearest truth A, 4.4 m away
+```
+
+**The contract of `Step`**
+
+- Every detection must be stamped with the scan time, and the scan time must not be earlier than the previous scan's. Otherwise it returns an error (`tracker.ErrOutOfOrder` for time going backwards) and changes nothing. Scans at the same time are allowed; an empty scan is valid and makes every track coast.
+- It returns the tracks that exist afterwards. The slice is a copy; the tracks themselves are live and are updated by later scans.
+- A track whose update the filter refuses coasts on its prediction for that scan. That is not an error, so set `OnError` to see it; without it these are silent.
+- The tracker is **not safe for concurrent use**: call `Step` from one goroutine at a time, or guard it with a mutex.
+
+`tracker.NewSingleTarget` follows at most one target. While it has a track it only updates it and ignores unclaimed detections; when it has none it asks the initiator, with the whole scan, and adopts the best candidate: most updates, then smallest covariance trace, then first. (Stone Soup takes an arbitrary one.)
+
+**How well it works.** In simulation (one target, 60 scans, 2 clutter detections per scan over a 200 m × 200 m area, 90% detection probability), averaged over 30 runs, the tracker follows the target on about 100% of steps, with 0.12 false tracks per scan and 1.03 track IDs on the target (so almost no track splitting). With a bearing-range sensor and a target crossing the ±π bearing cut, both the extended and the unscented filter followed it on 100% of steps over 22 crossing runs. These figures come from `TestEndToEndThroughClutter` and `TestEndToEndBearingRangeAcrossPi`, which also guard them.
+
+It has limits you should know about. With heavy clutter (about 5 detections per scan over the same area) and confirmation after 3 detections, roughly one false track stayed alive per scan in simulation: raise the number of confirming detections or tighten the gate. And because association is greedy, closely spaced crossing targets can swap identities.
+
+## 10. Simulating data
+
+The `simulate` package generates ground truth and detections for tests, demos and tuning; the examples above use it.
+
+```go
+rng := rand.New(rand.NewPCG(2026, 11)) // an explicit generator: the same seed reproduces a run
+
+path, err := simulate.Path("A", motion, startState, t0, time.Second, 40, rng)
+
+radar, err := simulate.NewDetector(sensor,
+    0.9,                              // detection probability
+    2,                                // mean clutter detections per scan
+    [][2]float64{{-100, 100}, {-100, 100}}, // where clutter falls, per measurement component
+    rng)
+scan := radar.Detect(now, []mat.Vector{path[k].State}) // scan.Detections, scan.Source
+```
+
+`Path` applies the motion model with process noise drawn from its covariance. `Detect` detects each target with the given probability, adds measurement noise from the model's covariance (wrapping bearings), and adds a Poisson-distributed number of clutter detections uniform over the ranges. Detections are shuffled, and `scan.Source[i]` says which target produced detection `i` (−1 for clutter). Everything is seeded, so results are reproducible; the generator is not NumPy's, so simulations can be compared with Stone Soup's only statistically, never number for number.
+
+## 11. Tuning and diagnosing a filter
 
 The filter's covariance is a *claim* about how wrong it is. Two statistics check that claim:
 
@@ -361,7 +482,7 @@ Rules of thumb:
 
 The test suite uses the same statistics (`filter/kalman_consistency_test.go`) and can serve as a template.
 
-## 10. Errors, panics and silent traps
+## 12. Errors, panics and silent traps
 
 **Returned as `error`** (check them):
 
@@ -369,14 +490,18 @@ The test suite uses the same statistics (`filter/kalman_consistency_test.go`) an
 - `state.NewGaussianState`: dimension mismatch, non-finite entries.
 - `state.NewDetection`: empty, wrong length for its model, **non-finite** measurement.
 - `Update`: detection or state length does not match the model; non-finite measurement; **innovation covariance not positive definite**; model singular at the predicted state (a bearing-range target exactly on the sensor).
+- `association`: a hypothesiser reports the offending detection by index when a detection does not match its model or the innovation covariance is not positive definite.
+- `lifecycle`: an initiator reports a detection with no measurement model, a model that cannot be inverted, or a model/prior dimension mismatch. A detection that cannot start a track for a numerical reason (the update is refused) is **skipped, not reported**: with clutter that is normal.
+- `tracker.Step`: a scan earlier than the previous one (`tracker.ErrOutOfOrder`), a detection not stamped with the scan time, a detection with no measurement, and failures from the associator or initiator. When it fails, nothing has changed.
 
-When `Update` returns an error, nothing was modified. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
+When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called, if you set it. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
 
 **Panics** (these indicate a bug in the calling code; they are not data errors):
 
 - Passing a state whose length does not match the model to `Predict`.
 - Gonum dimension mismatches in hand-built matrices.
 - Calling `Track.Last()` on an empty track.
+- A `CovarianceDeleter` whose mapping reaches beyond the track's state dimension.
 - `PredictMeasurement` on a UKF whose parameters are invalid for the model's state size (`Update` reports the same condition as an error).
 
 **Silent traps** (no error, wrong result, so guard against them):
@@ -386,16 +511,22 @@ When `Update` returns an error, nothing was modified. For the EKF this is the on
 - **Wrong angle units or conventions** in bearing measurements.
 - **Inconsistent units** between state, `q` and `R`.
 - **State order.** `[x, vx, y, vy]` is not `[x, y, vx, vy]`; mappings that assume the wrong one measure the wrong thing without complaint.
+- **Gate units** (see section 8.2): a chi-square quantile compared with an unsquared distance.
+- **Reusing the `dets` slice** while hypotheses from it are live: they point into it.
+- **Sharing a tracker between goroutines.** It is not safe for concurrent use.
+- **Greedy association** swapping the identities of closely spaced crossing targets.
 
-## 11. How it compares with Stone Soup
+## 13. How it compares with Stone Soup
 
-The Go filters were checked against Stone Soup 1.9.1 with hand-picked scenarios and with a randomised sweep: 165 random scenarios (random models, noise, priors, time steps, sensors and UKF parameters, a quarter of the steps being missed detections) replayed in 8 filter configurations, about 4,200 steps in all. At every update the posterior *and* the measurement prediction were compared.
+The Go code was checked against Stone Soup 1.9.1 with hand-picked scenarios and with a randomised sweep: 165 random scenarios (random models, noise, priors, time steps, sensors and UKF parameters, a quarter of the steps being missed detections) replayed in 8 filter configurations, about 4,200 steps in all. At every update the posterior *and* the measurement prediction were compared.
 
 | Comparison | Largest difference |
 |---|---|
 | Kalman / extended, with Stone Soup also using the Joseph form | below 1e-12 |
 | Extended, with Stone Soup given an exact Jacobian | 4e-12 |
 | Unscented, bearing-range | 3e-10 |
+
+(Those are for the filters, from a randomised sweep; the Phase 3 results are below.)
 
 **Deliberate differences** you may notice:
 
@@ -404,9 +535,27 @@ The Go filters were checked against Stone Soup 1.9.1 with hand-picked scenarios 
 3. **Refusing bad input.** Go returns an error for an indefinite innovation covariance, a non-finite measurement, or a zero-range EKF update. Stone Soup performs no such checks: for an indefinite innovation covariance, for instance, it inverts the matrix regardless and carries on with a meaningless update (this happened in 1 of the 40 randomised UKF scenarios).
 4. **Angles** wrap to **[−π, π)**, as Stone Soup's `Bearing`.
 
+5. **Mahalanobis distance** is computed through a Cholesky factorisation and returns an error if the innovation covariance is not positive definite; Stone Soup uses a pseudo-inverse and always returns a number.
+6. **Euclidean distance** wraps angular differences; Stone Soup's does not, so it can jump by 2π across the ±π cut.
+7. **Ties** in association resolve by track order, so results are reproducible. Stone Soup iterates over a set, so its ties are arbitrary.
+8. **Single-target tracker.** When several tracks are confirmed at once, Go adopts the one with most updates, then smallest covariance trace; Stone Soup pops an arbitrary one from a set.
+9. **Scan checking.** The Go tracker rejects out-of-order scans and detections not stamped with the scan time. Stone Soup does not check.
+
+**Phase 3 (association, lifecycle, tracker)** was checked the same way, with Stone Soup generating random scenarios and the Go code replaying them:
+
+| Component | Compared | Result |
+|---|---|---|
+| Hypothesiser and nearest neighbour (Kalman, EKF, UKF; three measures; finite and infinite gates; mixed detection times; several sensors) | 120 scenarios, 1,338 hypotheses | Same detections chosen, same order, distances within 1.3e-13 |
+| Deleters (all three) | 7,600 verdicts on scripted tracks | All agree |
+| Single-point and measurement-inversion initiators | 282 detections | Within 1e-9 |
+| Confirm-before-release initiator | 792 scans, 505 confirmed tracks | Same tracks, same histories, same tentative counts |
+| The complete tracker loops | 60 streams (45 multi-target, 15 single-target), 1,502 scans, 2,282 track-scans, with clutter, missed detections and late births | Same set of tracks after every scan, same estimates |
+
+The simulators cannot be compared number for number, because Go's random numbers are not NumPy's. They are tested statistically instead (detection rate, clutter count and distribution, noise covariance), and the tracker is tested end to end on simulated data (section 9).
+
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
-## 12. Developing the library
+## 14. Developing the library
 
 ```bash
 go test ./...                 # all tests; none need Python
@@ -421,10 +570,15 @@ go test ./filter -bench . -benchmem -run '^$'
 models/       motion and sensor models (no dependency on state)
 state/        GaussianState, Detection, MeasurementPrediction, Track
 filter/       Kalman, extended and unscented predictors/updaters
+association/  measures, gates, hypothesiser, nearest-neighbour associator
+lifecycle/    initiators and deleters
+tracker/      multi- and single-target tracking loops
+simulate/     ground-truth and detection simulators
 examples/     runnable programs used throughout this guide
 internal/     shared helpers (angles, matrices, fixture loading, test helpers)
 scripts/      Stone Soup fixture and sweep generators
-testdata/     fixtures/ (hand-picked scenarios) and sweep/ (randomised)
+testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
+              association, lifecycle and tracker scenarios)
 ```
 
 **Tests that compare against Stone Soup.** The Go tests never call Python: they replay JSON recorded from Stone Soup (committed under `testdata/`). Regenerate only on purpose:
@@ -434,6 +588,7 @@ python3 -m venv venv
 venv/bin/pip install -r scripts/requirements.txt
 venv/bin/python scripts/gen_fixtures.py --out testdata/fixtures
 venv/bin/python scripts/gen_sweep.py --out testdata/sweep
+venv/bin/python scripts/gen_phase3.py --out testdata/phase3
 ```
 
 Output is deterministic for a given Stone Soup version, which each file records. A failure message names the scenario, step, field and index with both values, so you can see exactly where Go and Stone Soup part ways.

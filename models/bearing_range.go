@@ -128,3 +128,22 @@ func (m *BearingRange) Residual(z, zPred mat.Vector) *mat.VecDense {
 		z.AtVec(1) - zPred.AtVec(1),
 	})
 }
+
+var _ Invertible = (*BearingRange)(nil)
+
+// Mapping implements Invertible: the state indices of x and y.
+func (m *BearingRange) Mapping() []int { return []int{m.mapping[0], m.mapping[1]} }
+
+// InverseFunction implements Invertible: the Cartesian position that would give
+// the measurement [bearing, range], offset by the sensor position, with every
+// other state component zero.
+func (m *BearingRange) InverseFunction(z mat.Vector) *mat.VecDense {
+	if z.Len() != 2 {
+		panic(fmt.Sprintf("models: bearing-range inverse expects a measurement of length 2, got %d", z.Len()))
+	}
+	bearing, rng := z.AtVec(0), z.AtVec(1)
+	out := mat.NewVecDense(m.ndimState, nil)
+	out.SetVec(m.mapping[0], m.offset[0]+rng*math.Cos(bearing))
+	out.SetVec(m.mapping[1], m.offset[1]+rng*math.Sin(bearing))
+	return out
+}

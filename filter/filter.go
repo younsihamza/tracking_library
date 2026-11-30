@@ -18,6 +18,9 @@ type Predictor interface {
 // inputs. Update fails if the innovation covariance is not positive definite
 // or the detection does not match the measurement model.
 type Updater interface {
+	// DefaultModel is the measurement model used for detections that carry
+	// none of their own.
+	DefaultModel() models.MeasurementModel
 	PredictMeasurement(pred state.GaussianState, m models.MeasurementModel) state.MeasurementPrediction
 	Update(pred state.GaussianState, det state.Detection) (state.GaussianState, error)
 }

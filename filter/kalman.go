@@ -73,6 +73,9 @@ func NewKalmanUpdater(m models.MeasurementModel) (*KalmanUpdater, error) {
 	return &KalmanUpdater{model: m}, nil
 }
 
+// DefaultModel implements Updater.
+func (u *KalmanUpdater) DefaultModel() models.MeasurementModel { return u.model }
+
 func (u *KalmanUpdater) resolve(m models.MeasurementModel) models.MeasurementModel {
 	if m != nil {
 		return m

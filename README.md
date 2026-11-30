@@ -1,15 +1,17 @@
 # tracking-library
 
-A Go library for state estimation and target tracking: **Kalman, extended Kalman and unscented Kalman filters**, with swappable motion models, sensor models and filters. It follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup) and is checked numerically against it, so your Go backends can track targets natively.
+A Go library for state estimation and target tracking: **Kalman, extended Kalman and unscented Kalman filters**, data association, track management and tracker loops, with swappable motion models, sensor models and filters. It follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup) and is checked numerically against it, so your Go backends can track targets natively.
 
-> **Status: `v0.x`, Phases 0–2 complete.** Filtering of a single target works and is verified against Stone Soup. Data association, track initiation/deletion, a multi-target tracker, simulators and metrics are not implemented yet. The API may change.
+> **Status: `v0.x`, Phases 0–3 complete.** Single-target and multi-target tracking works end to end (filters, gating, association, track initiation and deletion, tracker loops, simulators) and is verified against Stone Soup. Optimal assignment (GNN), PDA/JPDA, metrics and smoothers are not implemented yet. The API may change.
 
 | Implemented | Not yet |
 |---|---|
-| Kalman, extended and unscented filters | Data association (nearest neighbour, GNN, JPDA) |
-| Constant-velocity / acceleration / random-walk motion, per-axis | Track initiation and deletion, tracker loop |
-| Linear sensors, 2D bearing-range sensor (angle wrapping handled) | Simulators, OSPA/GOSPA metrics |
-| Measurement prediction for gating | Smoothers, IMM, particle filter, 3D bearing/elevation/range |
+| Kalman, extended and unscented filters | Optimal assignment (GNN), PDA/JPDA |
+| Constant-velocity / acceleration / random-walk motion, per-axis | Metrics (OSPA/GOSPA) |
+| Linear sensors, 2D bearing-range sensor (angle wrapping handled) | Smoothers, IMM, particle filter |
+| Mahalanobis/Euclidean measures, gating, nearest-neighbour association | 3D bearing/elevation/range, sensor rotation |
+| Track initiation (incl. confirm-before-release) and deletion | A logging interface |
+| Multi- and single-target trackers; seeded simulators | |
 
 ## Install
 
@@ -49,12 +51,13 @@ est, err := updater.Update(prediction, detection)
 
 ## Learn more
 
-- **[User guide](docs/guide.md)**: concepts, every model and filter, using the library in a service, gating, tuning, error behaviour, how it differs from Stone Soup.
+- **[User guide](docs/guide.md)**: concepts, every model and filter, association and gating, the tracker, simulation, tuning, error behaviour, how it differs from Stone Soup.
 - **Runnable examples** (`go run ./examples/<name>`):
   - [`quickstart`](examples/quickstart/main.go): a linear Kalman filter end to end.
   - [`bearing_range`](examples/bearing_range/main.go): a radar tracked by an EKF and a UKF across the ±π bearing cut.
   - [`stream`](examples/stream/main.go): a service-style wrapper handling two sensors, dropouts, late and malformed data.
-  - [`gating`](examples/gating/main.go): starting a track from one measurement and gating candidate detections.
+  - [`gating`](examples/gating/main.go): starting a track from one measurement, then gating candidate detections and picking one.
+  - [`tracker`](examples/tracker/main.go): the full pipeline: two simulated targets and clutter through the multi-target tracker.
 
 ## Development
 
@@ -64,7 +67,7 @@ go test -race ./...
 golangci-lint run ./...
 ```
 
-Tests compare against JSON recorded from Stone Soup 1.9.1 (`testdata/`); the guide's last section explains how to regenerate it.
+Tests compare against JSON recorded from Stone Soup 1.9.1 (`testdata/`), including randomised association, lifecycle and full-tracker scenarios; the guide's last section explains how to regenerate it.
 
 ## Licence and attribution
 

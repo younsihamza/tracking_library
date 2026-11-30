@@ -81,3 +81,32 @@ func TestCholeskyEpsSucceedsOnSingular(t *testing.T) {
 		}
 	}
 }
+
+func TestPinv(t *testing.T) {
+	// A full-column-rank tall matrix: pinv(A)·A = I.
+	a := mat.NewDense(3, 2, []float64{1, 2, 3, 4, 5, 6})
+	p, ok := Pinv(a, 1e-15)
+	if !ok {
+		t.Fatal("SVD did not converge")
+	}
+	var pa mat.Dense
+	pa.Mul(p, a)
+	if !mat.EqualApprox(&pa, Eye(2), 1e-12) {
+		t.Errorf("pinv(A)·A = %v, want I", mat.Formatted(&pa))
+	}
+	// A rank-deficient matrix: the Penrose condition A·pinv(A)·A = A holds.
+	b := mat.NewDense(2, 2, []float64{1, 2, 2, 4})
+	pb, _ := Pinv(b, 1e-15)
+	var bpb, bpbb mat.Dense
+	bpb.Mul(b, pb)
+	bpbb.Mul(&bpb, b)
+	if !mat.EqualApprox(&bpbb, b, 1e-12) {
+		t.Errorf("A·pinv(A)·A = %v, want A", mat.Formatted(&bpbb))
+	}
+	// A selection matrix H (as in LinearGaussian) has pinv(H) = Hᵀ.
+	h := mat.NewDense(2, 4, []float64{1, 0, 0, 0, 0, 0, 1, 0})
+	ph, _ := Pinv(h, 1e-15)
+	if !mat.EqualApprox(ph, h.T(), 1e-14) {
+		t.Errorf("pinv(H) = %v, want Hᵀ", mat.Formatted(ph))
+	}
+}

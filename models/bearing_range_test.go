@@ -149,3 +149,29 @@ func TestBearingRangeConstructorErrors(t *testing.T) {
 		})
 	}
 }
+
+// The inverse must undo the forward model, including with a sensor offset and
+// bearings on either side of the ±π cut.
+func TestInverseUndoesFunction(t *testing.T) {
+	br := newBR(t, [2]float64{10, -20})
+	lin, err := NewLinearGaussian(4, []int{2, 0}, mat.NewSymDense(2, []float64{1, 0, 0, 1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range [][]float64{{50, 7, 60, 7}, {-40, 1, -19, 1}, {-30, 0, -20.01, 0}, {10, 0, -80, 0}} {
+		state := mat.NewVecDense(4, x)
+		for name, m := range map[string]Invertible{"bearing-range": br, "linear": lin} {
+			inv := m.InverseFunction(m.Function(state))
+			for _, idx := range m.Mapping() {
+				if d := math.Abs(inv.AtVec(idx) - state.AtVec(idx)); d > 1e-10 {
+					t.Errorf("%s x=%v: inverse[%d] = %v, want %v", name, x, idx, inv.AtVec(idx), state.AtVec(idx))
+				}
+			}
+		}
+	}
+	// Unobserved components are zero.
+	inv := br.InverseFunction(br.Function(mat.NewVecDense(4, []float64{5, 9, 6, 9})))
+	if inv.AtVec(1) != 0 || inv.AtVec(3) != 0 {
+		t.Errorf("unobserved components not zero: %v", mat.Formatted(inv))
+	}
+}
