@@ -24,12 +24,32 @@ import (
 // would silently produce a covariance with negative variances.
 var ErrOutOfOrder = errors.New("tracker: scan time is earlier than the previous scan")
 
-// Config assembles a tracker from its parts. Associator, Updater, Initiator and
-// Deleter are required.
+// Config assembles a tracker from its parts. Updater, Initiator and Deleter are
+// required, and so is exactly one of Associator and Mixture.
 type Config struct {
-	// Associator pairs tracks with detections. Its hypothesiser holds the
-	// predictor and the gate.
+	// Associator pairs tracks with detections, one detection (or none) per
+	// track. Its hypothesiser holds the predictor and the gate.
 	Associator association.DataAssociator
+	// Mixture is the probabilistic alternative (PDA, JPDA): every track keeps
+	// all its candidate detections with probabilities, and its new estimate is
+	// the probability-weighted merge of the updates. Set it instead of Associator.
+	Mixture association.MixtureAssociator
+	// ClaimBestOnly applies to Mixture. By default (Stone Soup's rule) a track
+	// claims every detection that is more probable for it than a missed
+	// detection, and claimed detections are withheld from the initiator. When
+	// two targets are close, the first target's track then claims the second's
+	// detections and the second target is slow to be picked up. With
+	// ClaimBestOnly a track claims only its single most probable detection (if
+	// that beats a miss), leaving the rest for the initiator. The track's own
+	// estimate is the same either way.
+	//
+	// It helps with a few close targets seen by one sensor. It can hurt in a
+	// crowd, and with several sensors: the detections no track claims feed the
+	// initiator, which then starts duplicates of targets that are already
+	// tracked (with 100 targets, 3 sensors and a crowded field it ended with
+	// four times as many tracks as targets). Try it on your scene before
+	// relying on it.
+	ClaimBestOnly bool
 	// Updater folds a detection into a track's prediction.
 	Updater filter.Updater
 	// Initiator starts tracks from detections no track claimed. A
@@ -56,8 +76,10 @@ type Config struct {
 
 func (c *Config) validate() error {
 	switch {
-	case c.Associator == nil:
-		return errors.New("tracker: nil associator")
+	case c.Associator == nil && c.Mixture == nil:
+		return errors.New("tracker: no associator: set Associator or Mixture")
+	case c.Associator != nil && c.Mixture != nil:
+		return errors.New("tracker: set Associator or Mixture, not both")
 	case c.Updater == nil:
 		return errors.New("tracker: nil updater")
 	case c.Initiator == nil:
@@ -126,6 +148,90 @@ func (b *base) advance(a association.Association) (used bool) {
 	return false
 }
 
+// associate runs the configured associator over tracks and applies its answer
+// to each of them. The result says, for each detection, whether a track used it.
+func (b *base) associate(tracks []*state.Track, dets []state.Detection, now time.Time) ([]bool, error) {
+	used := make([]bool, len(dets))
+	if b.cfg.Mixture != nil {
+		assocs, err := b.cfg.Mixture.AssociateMixture(tracks, dets, now)
+		if err != nil {
+			return nil, fmt.Errorf("tracker: association: %w", err)
+		}
+		for _, a := range assocs {
+			b.advanceMixture(a, dets, used)
+		}
+		return used, nil
+	}
+	assocs, err := b.cfg.Associator.Associate(tracks, dets, now)
+	if err != nil {
+		return nil, fmt.Errorf("tracker: association: %w", err)
+	}
+	for _, a := range assocs {
+		if b.advance(a) {
+			used[detIndex(dets, a.Hypothesis.Detection)] = true
+		}
+	}
+	return used, nil
+}
+
+// advanceMixture applies a probabilistic association, as Stone Soup's mixture
+// trackers do: each detection hypothesis updates the prediction, the missed
+// hypothesis keeps it, and the results are merged with the hypotheses'
+// probabilities into one Gaussian. The estimate counts as an update, and the
+// detections count as used, if some detection is more probable than a missed
+// detection (see Config.ClaimBestOnly for which ones count as used); otherwise
+// the merged estimate is stored as a prediction.
+//
+// If any of the updates is refused, the track coasts on its prediction.
+func (b *base) advanceMixture(a association.MixtureAssociation, dets []state.Detection, used []bool) {
+	comps := make([]state.GaussianState, len(a.Hypotheses))
+	weights := make([]float64, len(a.Hypotheses))
+	missedW := a.Hypotheses[0].Weight
+	updated := false
+	for i, wh := range a.Hypotheses {
+		weights[i] = wh.Weight
+		if wh.Hypothesis.Missed() {
+			comps[i] = wh.Hypothesis.Prediction
+			continue
+		}
+		post, err := b.cfg.Updater.Update(wh.Hypothesis.Prediction, *wh.Hypothesis.Detection)
+		if err != nil {
+			if b.cfg.OnError != nil {
+				b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", err))
+			}
+			a.Track.Append(a.Hypotheses[0].Hypothesis.Prediction, false)
+			return
+		}
+		comps[i] = post
+		if wh.Weight > missedW {
+			updated = true
+		}
+	}
+	merged, err := filter.ReduceMixture(comps, weights)
+	if err != nil {
+		if b.cfg.OnError != nil {
+			b.cfg.OnError(a.Track, fmt.Errorf("merging the hypotheses failed, coasting on the prediction: %w", err))
+		}
+		a.Track.Append(a.Hypotheses[0].Hypothesis.Prediction, false)
+		return
+	}
+	a.Track.Append(merged, updated)
+	best := -1
+	for i, wh := range a.Hypotheses {
+		if i == 0 || wh.Weight <= missedW {
+			continue
+		}
+		if !b.cfg.ClaimBestOnly {
+			used[detIndex(dets, wh.Hypothesis.Detection)] = true
+		} else if best < 0 || wh.Weight > a.Hypotheses[best].Weight {
+			best = i
+		}
+	}
+	if best >= 0 {
+		used[detIndex(dets, a.Hypotheses[best].Hypothesis.Detection)] = true
+	}
+}
+
 // MultiTarget tracks any number of targets. It is not safe for concurrent use;
 // call Step from one goroutine at a time (or guard it with a mutex).
 type MultiTarget struct {
@@ -159,14 +265,9 @@ func (m *MultiTarget) Step(now time.Time, dets []state.Detection) ([]*state.Trac
 
 	used := make([]bool, len(dets))
 	if len(m.tracks) > 0 {
-		assocs, err := m.cfg.Associator.Associate(m.tracks, dets, now)
-		if err != nil {
-			return nil, fmt.Errorf("tracker: association: %w", err)
-		}
-		for _, a := range assocs {
-			if m.advance(a) {
-				used[detIndex(dets, a.Hypothesis.Detection)] = true
-			}
+		var err error
+		if used, err = m.associate(m.tracks, dets, now); err != nil {
+			return nil, err
 		}
 	}
 
@@ -231,11 +332,9 @@ func (s *SingleTarget) Step(now time.Time, dets []state.Detection) ([]*state.Tra
 		return nil, err
 	}
 	if s.track != nil {
-		assocs, err := s.cfg.Associator.Associate([]*state.Track{s.track}, dets, now)
-		if err != nil {
-			return nil, fmt.Errorf("tracker: association: %w", err)
+		if _, err := s.associate([]*state.Track{s.track}, dets, now); err != nil {
+			return nil, err
 		}
-		s.advance(assocs[0])
 	}
 	if s.track != nil && s.cfg.Deleter.ShouldDelete(s.track, now) {
 		if s.cfg.OnDelete != nil {

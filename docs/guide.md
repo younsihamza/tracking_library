@@ -13,7 +13,7 @@ How to use `tracking-library`, a Go library for state estimation and target trac
 7. [Using a single filter in a service](#7-using-a-single-filter-in-a-service)
 8. [Association, gating and track initiation](#8-association-gating-and-track-initiation)
 9. [The tracker](#9-the-tracker)
-10. [Simulating data](#10-simulating-data)
+10. [Simulating data and scoring a tracker](#10-simulating-data-and-scoring-a-tracker)
 11. [Tuning and diagnosing a filter](#11-tuning-and-diagnosing-a-filter)
 12. [Errors, panics and silent traps](#12-errors-panics-and-silent-traps)
 13. [How it compares with Stone Soup](#13-how-it-compares-with-stone-soup)
@@ -27,13 +27,15 @@ You give the library a motion model (how targets move), a measurement model (wha
 
 | Available now | Not implemented yet |
 |---|---|
-| Linear Kalman, extended (EKF) and unscented (UKF) filters | Optimal assignment (global nearest neighbour), PDA/JPDA |
-| Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | Tracking metrics (OSPA/GOSPA) |
-| Linear sensors; 2D bearing-range sensor | Smoothers, IMM, particle filter |
-| Measures (Mahalanobis, Euclidean), gating, hypotheses, nearest-neighbour association | 3D elevation/bearing/range, sensor rotation |
-| Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | Nonlinear motion models |
-| Single- and multi-target tracker loops | A logging interface |
-| Seeded simulators for ground truth, detections and clutter | |
+| Linear Kalman, extended (EKF) and unscented (UKF) filters | Smoothers, IMM, particle filter |
+| Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | 3D elevation/bearing/range, sensor rotation |
+| Linear sensors; 2D bearing-range sensor | Nonlinear motion models |
+| Measures (Mahalanobis, Euclidean), gating, hypotheses | A logging interface |
+| Nearest-neighbour and global nearest-neighbour (optimal assignment) association | Faster JPDA for dense scenes (EHM, belief propagation) |
+| PDA and JPDA probabilistic association, with a Gaussian-mixture tracker | |
+| Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | |
+| Single- and multi-target tracker loops | |
+| Seeded simulators; OSPA and GOSPA tracking metrics | |
 
 The library is at `v0.x`: the API may still change.
 
@@ -53,11 +55,12 @@ Packages you will import:
 |---|---|
 | `models` | Motion models and sensor models |
 | `state` | `GaussianState`, `Detection`, `MeasurementPrediction`, `Hypothesis`, `Track` |
-| `filter` | Kalman, extended and unscented predictors and updaters |
-| `association` | Measures, gates, hypothesiser, nearest-neighbour associator |
+| `filter` | Kalman, extended and unscented predictors and updaters; Gaussian-mixture reduction |
+| `association` | Measures, gates, hypothesisers; nearest-neighbour, GNN, PDA and JPDA associators |
 | `lifecycle` | Track initiators and deleters |
 | `tracker` | The multi- and single-target tracking loops |
 | `simulate` | Ground truth, detections and clutter for tests and demos |
+| `metrics` | OSPA and GOSPA, to score a tracker against ground truth |
 
 ## 3. Core ideas in five minutes
 
@@ -365,17 +368,94 @@ Here `ν` is the innovation, computed with the model's `Residual`, so bearing di
 
 A gate of `math.Inf(1)` disables gating. The hypotheses reference the elements of the `dets` slice you pass, so keep that slice unchanged while you use them.
 
-### 8.3 Choosing: nearest neighbour
+### 8.3 Choosing: nearest neighbour or global nearest neighbour
 
-`association.NewNearestNeighbour(hypothesiser)` picks one hypothesis per track. It is **greedy and global**: it repeatedly takes the single best (track, detection) pair across all tracks, removes that detection from consideration, and continues until every track has a hypothesis. A track whose candidates were all taken falls back to its missed-detection hypothesis. Ties go to the earlier track, so results are reproducible.
+An associator picks one hypothesis per track. There are two, and both take the hypothesiser above.
 
 ```go
-chosen, err := nn.Associate(tracks, dets, now) // one entry per track, in the same order
+nn, err := association.NewNearestNeighbour(hyp) // greedy
+gnn, err := association.NewGNN(hyp)             // optimal
+
+chosen, err := gnn.Associate(tracks, dets, now) // one entry per track, in the same order
 ```
 
-Greedy is not optimal: two close tracks can steal each other's best detection, and the test suite pins an example of exactly that. Global nearest neighbour with optimal assignment is planned for a later phase.
+**`NearestNeighbour` is greedy and global.** It repeatedly takes the single best (track, detection) pair across all tracks, removes that detection from consideration, and continues until every track has a hypothesis. A track whose candidates were all taken falls back to its missed-detection hypothesis. Ties go to the earlier track, so results are reproducible.
 
-### 8.4 Deleting tracks
+**`GNN` minimises the total distance over all tracks at once**, with the Hungarian algorithm. Greedy is not optimal: when two tracks compete for the same detection it can take the single best pair and leave the other track with a much worse one. GNN considers the whole assignment. Each track also has a missed-detection option costing the gate distance, so a track is left unassigned when no detection is worth more than the gate.
+
+|  | `NearestNeighbour` | `GNN` |
+|---|---|---|
+| Result | Greedy, sub-optimal when tracks compete | Minimum total distance |
+| Cost | Cheap | Hungarian algorithm, O(n²m) |
+| Infinite gate (`math.Inf(1)`) | Works | **Errors if there are more tracks than detections**, as in Stone Soup: with no finite missed-detection cost, every track must take a detection. Use a finite gate. |
+
+When two different assignments have exactly the same total cost, GNN may return either; both are optimal.
+
+**What GNN buys.** On 250 randomly generated dense problems (tracks packed together, competing for detections) the optimal assignment differed from the greedy one in 94, and GNN matched Stone Soup's optimum in every one. In simulation of two targets travelling side by side with missed detections, GNN scored a lower GOSPA than nearest neighbour at 3, 5 and 8 m separation, and at 8 m it kept target identities markedly better (0.72 identity switches per run against 1.38). The effect is real but modest, and it nearly vanishes when targets are closer together than the sensor noise can resolve: on crossing targets passing within a couple of metres, nearest neighbour made 42 identity switches over 40 scenarios and GNN 41. If you need more than this, the probabilistic methods of the next section are the alternative.
+
+### 8.4 Probabilistic association: PDA and JPDA
+
+Nearest neighbour and GNN commit to one detection per track, so a wrong choice in an ambiguous scene corrupts the track. **PDA** and **JPDA** do not choose. Every detection that passes the gate stays a candidate, with the probability that it is the target's measurement, and the track's new estimate is the probability-weighted mixture of the updates, reduced to one Gaussian (`filter.ReduceMixture`). Runnable: [`examples/jpda`](../examples/jpda/main.go).
+
+```go
+pdaHyp, err := association.NewPDAHypothesiser(predictor, updater, association.PDAConfig{
+    PDetect:        0.9,              // probability the sensor detects a target that is there
+    PGate:          0.99,             // probability a true detection falls inside the gate
+    ClutterDensity: 0.3 / (160 * 60), // false detections per unit of measurement space; 0 = estimate it
+})
+jpda, err := association.NewJPDA(pdaHyp, 0) // or association.NewPDA(pdaHyp)
+
+trk, err := tracker.NewMultiTarget(tracker.Config{
+    Mixture:   jpda, // instead of Associator
+    Updater:   updater,
+    Initiator: initiator, // still built on nearest neighbour or GNN, which it needs
+    Deleter:   deleter,
+})
+```
+
+**The weights.** With likelihood ratio ℓᵢ = N(zᵢ; ẑ, S)·P_D / λ for detection *i*, where λ is the clutter density, the probabilities are proportional to ℓᵢ for a detection and to 1 − P_D·P_G for a missed detection, normalised to sum to 1. The gate is the chi-square quantile of the measurement dimension at `PGate`, applied to the squared Mahalanobis distance (section 8.2). The parameters have no defaults, because they describe your sensor and scene:
+
+| Parameter | Meaning |
+|---|---|
+| `PDetect` ∈ (0, 1] | Probability that the sensor detects a target that is present. |
+| `PGate` ∈ (0, 1) | Probability that a true detection falls in the gate. |
+| `ClutterDensity` ≥ 0 | Expected false detections **per unit of measurement space** per scan: per m² for a 2D position sensor, per radian·metre for bearing-range. Zero means "estimate it" from the validated detections (all but one are assumed clutter), which is Bar-Shalom's parametric PDA. |
+| `IncludeAll` | Also return detections outside the gate, with their (tiny) weights. Needs a `ClutterDensity`. |
+
+**PDA or JPDA.** PDA handles each track alone. That is right for one target in clutter, and wrong for several: two tracks near one detection each take it almost whole (in the example, two tracks 4 m apart with a detection between them both give it probability 1.000). **JPDA** weighs *joint* events in which no detection belongs to two tracks, so the two share it (0.5 each, the rest "missed"). It enumerates the joint events exactly, but only among tracks that share a candidate detection; the cost grows exponentially with the size of such a cluster. `NewJPDA`'s second argument caps the events per cluster (default 1,048,576) and `AssociateMixture` returns `association.ErrTooManyHypotheses` instead of running away; tighten the gate or `PGate` if you hit it.
+
+**In the tracker.** A track counts as *updated* on a scan only if some detection is more probable for it than a miss; otherwise the merged estimate is stored as a prediction. That is Stone Soup's rule, and it is also how detections are *claimed*: those more probable than a miss are withheld from the initiator. When targets are close this has a cost. The first target's track claims the second target's detections too, so the initiator never sees them and the second target is slow to be picked up. `Config.ClaimBestOnly` claims only each track's single most probable detection and leaves the rest to the initiator; the track's own estimate is unchanged. It is not a free improvement: see the crowd results below.
+
+**What it buys, measured.** Two targets side by side, detection probability 0.95, 0.3 clutter detections per scan, 60 paired runs, mean GOSPA per scan (lower is better):
+
+| Separation | NN | GNN | PDA | JPDA | JPDA, `ClaimBestOnly` |
+|---|---|---|---|---|---|
+| 3 m | 3.000 | 2.890 | 7.003 | 3.536 | **2.730** |
+| 5 m | 3.089 | 2.991 | 7.169 | 3.375 | **2.774** |
+| 8 m | 3.010 | 2.810 | 5.958 | 2.988 | **2.744** |
+| 15 m | 2.680 | 2.671 | 3.196 | 2.679 | 2.679 |
+
+Read it as a measurement of one scene, not a ranking. PDA is a single-target method and falls apart with two targets. JPDA with the default claiming rule is behind GNN because of the slow pick-up described above: it leaves roughly twice as much target uncovered (GOSPA's missed component), mostly in the first ten scans, while its position error on the targets it does track is no worse than GNN's. With `ClaimBestOnly` the early pick-up matches GNN's and JPDA is ahead of it at 3–8 m (by 2–7%), and level beyond that. These are what `TestProbabilisticTrackersOnCloselySpacedTargets` measures and guards.
+
+**Many targets, several sensors.** `TestJPDAHundredTargetsThreeSensors` tracks 100 targets for 40 scans through three sensors (a 3 m and a 5 m position sensor, and a bearing-range radar off to one side, each with its own detection probability and 10 clutter detections per scan, about 280 detections per time step in all). Means over 5 seeds:
+
+| Scene | Method | Final tracks (truth: 100) | GOSPA | Identity switches | Largest cluster of competing tracks |
+|---|---|---|---|---|---|
+| Sparse, 1000 m field | JPDA | 102 | 41.1 | 17 | 3 |
+| | JPDA, `ClaimBestOnly` | 103 | 43.6 | 24 | 4 |
+| | GNN | 102 | 43.2 | 21 | – |
+| Crowded, 300 m field | JPDA | 131 | 81.2 | 125 | 30 |
+| | JPDA, `ClaimBestOnly` | **417** | 200.4 | 628 | 112 |
+| | GNN | 119 | 84.5 | 130 | – |
+
+- In the sparse scene every method tracks every target and the clusters stay at 3 or 4 tracks, so JPDA's exact enumeration costs little: about 19 ms per sensor step against 12–15 ms for GNN. There is nothing for JPDA to gain over GNN here.
+- In the crowded scene JPDA with Stone Soup's rule matches GNN (GOSPA 81 against 85, not a meaningful difference). Clusters reach 30 tracks, and on average 7 of the 120 sensor steps per run exceeded the 200,000-event limit.
+- **`ClaimBestOnly` fails here**: with several sensors and a crowd, the detections no track claims feed the initiator, which starts duplicates of targets that are already tracked, and JPDA keeps the duplicates alive. The clusters then grow to 100+ tracks and more than half the steps overflow. Use it only after trying it on your scene.
+- **An overflowing cluster loses the scan.** `tracker.Step` returns the `ErrTooManyHypotheses` error and changes nothing. The test therefore wraps JPDA so that it falls back to PDA when a cluster is too large; do the same in a service, or you will drop whole scans in dense moments.
+
+**Several sensors.** Detection probability and clutter density belong to the sensor, and a `PDAHypothesiser` has just one of each. The pattern that works is one `JPDA` (hence one hypothesiser) per sensor, behind a small `MixtureAssociator` that you point at the right one before each `Step`, and one `Step` per sensor at the same timestamp. A track can then be updated by every sensor in one time step. (A single `Step` that carries all the sensors' detections also runs, but then one detection probability and one clutter density must serve all three.) The test's `perSensor` type is a worked example.
+
+### 8.5 Deleting tracks
 
 A *deleter* decides when a track is no longer worth keeping.
 
@@ -391,7 +471,7 @@ A *deleter* decides when a track is no longer worth keeping.
 
 ```go
 trk, err := tracker.NewMultiTarget(tracker.Config{
-    Associator: nearestNeighbour, // pairs tracks with detections
+    Associator: gnn, // pairs tracks with detections (or nearest neighbour)
     Updater:    updater,
     Initiator:  multiMeasurementInitiator, // confirms tracks before releasing them
     Deleter:    deleter,
@@ -431,13 +511,17 @@ scan 40: 3 detections -> 1 tracks
 - A track whose update the filter refuses coasts on its prediction for that scan. That is not an error, so set `OnError` to see it; without it these are silent.
 - The tracker is **not safe for concurrent use**: call `Step` from one goroutine at a time, or guard it with a mutex.
 
+With `Config.Mixture` set (section 8.4) instead of `Associator`, the tracker applies a probabilistic association the way Stone Soup's mixture trackers do, and `NewSingleTarget` works the same way.
+
 `tracker.NewSingleTarget` follows at most one target. While it has a track it only updates it and ignores unclaimed detections; when it has none it asks the initiator, with the whole scan, and adopts the best candidate: most updates, then smallest covariance trace, then first. (Stone Soup takes an arbitrary one.)
 
 **How well it works.** In simulation (one target, 60 scans, 2 clutter detections per scan over a 200 m × 200 m area, 90% detection probability), averaged over 30 runs, the tracker follows the target on about 100% of steps, with 0.12 false tracks per scan and 1.03 track IDs on the target (so almost no track splitting). With a bearing-range sensor and a target crossing the ±π bearing cut, both the extended and the unscented filter followed it on 100% of steps over 22 crossing runs. These figures come from `TestEndToEndThroughClutter` and `TestEndToEndBearingRangeAcrossPi`, which also guard them.
 
-It has limits you should know about. With heavy clutter (about 5 detections per scan over the same area) and confirmation after 3 detections, roughly one false track stayed alive per scan in simulation: raise the number of confirming detections or tighten the gate. And because association is greedy, closely spaced crossing targets can swap identities.
+It has limits you should know about. With heavy clutter (about 5 detections per scan over the same area) and confirmation after 3 detections, roughly one false track stayed alive per scan in simulation: raise the number of confirming detections or tighten the gate. And closely spaced targets can swap identities: global nearest neighbour (section 8.3) and JPDA (section 8.4) reduce this compared with greedy nearest neighbour but cannot remove it when the targets are closer together than the sensor noise can resolve.
 
-## 10. Simulating data
+## 10. Simulating data and scoring a tracker
+
+### 10.1 Simulating
 
 The `simulate` package generates ground truth and detections for tests, demos and tuning; the examples above use it.
 
@@ -455,6 +539,33 @@ scan := radar.Detect(now, []mat.Vector{path[k].State}) // scan.Detections, scan.
 ```
 
 `Path` applies the motion model with process noise drawn from its covariance. `Detect` detects each target with the given probability, adds measurement noise from the model's covariance (wrapping bearings), and adds a Poisson-distributed number of clutter detections uniform over the ranges. Detections are shuffled, and `scan.Source[i]` says which target produced detection `i` (−1 for clutter). Everything is seeded, so results are reproducible; the generator is not NumPy's, so simulations can be compared with Stone Soup's only statistically, never number for number.
+
+### 10.2 Scoring a tracker: OSPA and GOSPA
+
+Given the true positions and a tracker's estimated positions at one scan, `metrics.OSPA` and `metrics.GOSPA` reduce the comparison to one number that penalises position error and cardinality error (missed targets and false tracks) together. Compute them every scan and average.
+
+```go
+dist := metrics.Euclidean(nil) // or Euclidean([]int{0, 2}) to compare chosen components of longer vectors
+ospa, err := metrics.OSPA(estimates, truths, 15 /* cutoff c */, 1 /* order p */, dist)
+g, err := metrics.GOSPA(estimates, truths, 15, 2, dist) // g.Distance, g.Localisation, g.Missed, g.False
+```
+
+Both take a **cutoff `c`**: a pair further apart than `c` counts as one miss plus one false track, and an unmatched point costs `c`. Choose it as the largest error you would still call "the same target". `p` weights large errors more as it grows; 1 and 2 are the usual choices.
+
+| | OSPA | GOSPA |
+|---|---|---|
+| Returns | One number, between 0 and `c` | The distance and its breakdown: `Localisation`, `Missed`, `False`, and which estimate each target was matched to (`Assignment`) |
+| Use it for | A single comparable score | Seeing *why* a tracker scores badly: poor accuracy, missed targets or false tracks |
+| Units | The distance unit | `Distance` is in the distance unit; the three components are in p-th-power units and sum to `Distance^p` |
+
+Runnable: [`examples/scoring`](../examples/scoring/main.go) tracks the same simulated scene (two targets 6 m apart, missed detections, clutter) with both associators and scores each with GOSPA, averaged over 40 runs:
+
+```
+nearest neighbour        mean GOSPA 3.170   (missed 10.74, false 4.44, in p² units)   identity switches per run 1.62
+global nearest neighbour mean GOSPA 2.845   (missed 10.35, false 1.97, in p² units)   identity switches per run 1.05
+```
+
+Two limits to remember. **Neither can see identity swaps**: exchanging which track follows which of two nearby targets leaves the sets of positions unchanged, so count identity switches separately if they matter (the tracker tests do). And **neither is defined here for p = ∞**, nor does GOSPA include Stone Soup's optional switching penalty (whose default of zero gives the same result).
 
 ## 11. Tuning and diagnosing a filter
 
@@ -492,6 +603,7 @@ The test suite uses the same statistics (`filter/kalman_consistency_test.go`) an
 - `Update`: detection or state length does not match the model; non-finite measurement; **innovation covariance not positive definite**; model singular at the predicted state (a bearing-range target exactly on the sensor).
 - `association`: a hypothesiser reports the offending detection by index when a detection does not match its model or the innovation covariance is not positive definite.
 - `lifecycle`: an initiator reports a detection with no measurement model, a model that cannot be inverted, or a model/prior dimension mismatch. A detection that cannot start a track for a numerical reason (the update is refused) is **skipped, not reported**: with clutter that is normal.
+- `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
 - `tracker.Step`: a scan earlier than the previous one (`tracker.ErrOutOfOrder`), a detection not stamped with the scan time, a detection with no measurement, and failures from the associator or initiator. When it fails, nothing has changed.
 
 When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called, if you set it. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
@@ -514,7 +626,11 @@ When `Update` returns an error, nothing was modified. Inside the tracker a refus
 - **Gate units** (see section 8.2): a chi-square quantile compared with an unsquared distance.
 - **Reusing the `dets` slice** while hypotheses from it are live: they point into it.
 - **Sharing a tracker between goroutines.** It is not safe for concurrent use.
-- **Greedy association** swapping the identities of closely spaced crossing targets.
+- **PDA with several targets.** It treats tracks independently, so neighbours feed on the same detections. Use JPDA.
+- **JPDA's claiming rule** (section 8.4): with a few close targets, `ClaimBestOnly` gets the second target picked up promptly; in a crowd with several sensors it makes the initiator start duplicate tracks.
+- **JPDA clusters.** A cluster of competing tracks that is too large returns `ErrTooManyHypotheses`, and `Step` then drops the whole scan unless you fall back to PDA yourself.
+- **Clutter density units.** It is per unit of *measurement* space, so a bearing-range sensor's value is per radian·metre, not per m².
+- **Identity swaps** between closely spaced targets. Global nearest neighbour reduces them; OSPA and GOSPA cannot detect them.
 
 ## 13. How it compares with Stone Soup
 
@@ -553,6 +669,36 @@ The Go code was checked against Stone Soup 1.9.1 with hand-picked scenarios and 
 
 The simulators cannot be compared number for number, because Go's random numbers are not NumPy's. They are tested statistically instead (detection rate, clutter count and distribution, noise covariance), and the tracker is tested end to end on simulated data (section 9).
 
+**Phase 4 (assignment, GNN, metrics)** was checked in the same way:
+
+| Component | Compared | Result |
+|---|---|---|
+| Hungarian solver vs SciPy's `linear_sum_assignment` | 600 random rectangular matrices, some with forbidden entries | Same totals; same assignments wherever the optimum is unique (446 cases); the same 8 infeasible matrices reported |
+| GNN association vs Stone Soup's `GNNWith2DAssignment` | 370 random scenarios, including 250 dense ones built so greedy and global differ | Same optimal total cost in all; identical assignment in all but one tie; the same 13 infeasible problems reported |
+| The complete tracker loop with GNN | 60 recorded streams, 1,502 scans | Same set of tracks and estimates after every scan |
+| GOSPA vs Stone Soup | 500 random point sets, random mappings, c and p | Agrees in all four components on every one |
+| OSPA vs Stone Soup | the same 500 | Agrees on 496 (all with p = 1 do) |
+| **Crossing targets**, nearest neighbour and GNN | 40 recorded scenarios of 2–3 crossing targets with clutter and missed detections, 1,280 scans, each scored by Stone Soup | Same number of tracks, same OSPA and GOSPA (and its missed/false/localisation parts), scan by scan, for both associators |
+
+On those crossing scenarios Stone Soup's own scores show GNN modestly ahead of nearest neighbour (mean OSPA 3.40 against 3.45, mean GOSPA 5.32 against 5.40), and Go reproduces both to the digit.
+
+**PDA and JPDA** were checked against Stone Soup's `PDAHypothesiser`, `PDA`, `JPDA` and mixture trackers:
+
+| Component | Compared | Result |
+|---|---|---|
+| PDA hypothesis weights, PDA and JPDA weights (Kalman with 1-, 2- and 3-dimensional measurements, EKF and UKF with bearing-range; given and estimated clutter density; with and without `include_all`; tracks packed so their gates overlap) | 240 scenarios, 837 tracks, 8,556 weights | Within 5e-14. JPDA's weights differ from PDA's by more than 0.001 on 587 of the 837 tracks, so the joint events are really exercised |
+| The multi-target and single-target tracker loops with PDA | 60 recorded streams, 1,502 scans, 2,245 track-scans | Same set of tracks and estimates after every scan |
+| The same with JPDA | 60 streams, 1,502 scans, 2,220 track-scans | Same |
+
+**More deliberate differences**:
+
+10. **OSPA with p > 1.** Stone Soup chooses the assignment that minimises the sum of distances and then reports the p-th power mean, which is not the minimum of that quantity. Go minimises the sum of p-th powers, which is the definition, and is checked against an independent brute force. For p = 1 they are identical. On 4 of the 500 random cases with p > 1, Stone Soup's value was higher than the true OSPA, by up to 0.2%.
+11. **GNN ties.** When several assignments are equally optimal Go and Stone Soup (or SciPy) can return different ones; the total cost is the same.
+12. **PDA density and bearings.** Stone Soup's PDA density takes the plain difference of the measurement and its prediction, so a target near the ±π cut is treated as far from its own detection. Go wraps the residual, as everywhere else. The recorded scenarios keep their bearings away from the cut for that reason, and a Go test checks the weights are the same at bearing 0.5 and at π − 0.001.
+13. **JPDA enumeration.** Stone Soup enumerates the product of every track's hypotheses, whatever the tracks. Go enumerates only within clusters of tracks that share a candidate detection, which gives the same marginals, and caps the work (`ErrTooManyHypotheses`). The results agree to rounding.
+14. **PDA parameters.** Stone Soup defaults `prob_detect` to 0.85 and `prob_gate` to 0.95; Go makes you choose. A gate probability of 1 (infinite gate) is rejected. A non-positive-definite innovation covariance is an error in Go, where Stone Soup substitutes the nearest positive-definite matrix.
+15. **Claiming.** Go adds `ClaimBestOnly`; the default is Stone Soup's rule.
+
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
 ## 14. Developing the library
@@ -569,16 +715,18 @@ go test ./filter -bench . -benchmem -run '^$'
 ```
 models/       motion and sensor models (no dependency on state)
 state/        GaussianState, Detection, MeasurementPrediction, Track
-filter/       Kalman, extended and unscented predictors/updaters
-association/  measures, gates, hypothesiser, nearest-neighbour associator
+filter/       Kalman, extended and unscented predictors/updaters; mixture reduction
+association/  measures, gates, hypothesisers; nearest-neighbour, GNN, PDA and JPDA associators
 lifecycle/    initiators and deleters
 tracker/      multi- and single-target tracking loops
+metrics/      OSPA and GOSPA
 simulate/     ground-truth and detection simulators
 examples/     runnable programs used throughout this guide
-internal/     shared helpers (angles, matrices, fixture loading, test helpers)
+internal/     shared helpers (angles, matrices, the Hungarian solver, fixture loading, test helpers)
 scripts/      Stone Soup fixture and sweep generators
 testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
-              association, lifecycle and tracker scenarios)
+              association, lifecycle and tracker scenarios), phase4/ (assignment, GNN,
+              PDA/JPDA, metrics, crossing targets)
 ```
 
 **Tests that compare against Stone Soup.** The Go tests never call Python: they replay JSON recorded from Stone Soup (committed under `testdata/`). Regenerate only on purpose:
@@ -589,6 +737,7 @@ venv/bin/pip install -r scripts/requirements.txt
 venv/bin/python scripts/gen_fixtures.py --out testdata/fixtures
 venv/bin/python scripts/gen_sweep.py --out testdata/sweep
 venv/bin/python scripts/gen_phase3.py --out testdata/phase3
+(cd scripts && ../venv/bin/python gen_phase4.py --out ../testdata/phase4)
 ```
 
 Output is deterministic for a given Stone Soup version, which each file records. A failure message names the scenario, step, field and index with both values, so you can see exactly where Go and Stone Soup part ways.

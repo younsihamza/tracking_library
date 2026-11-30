@@ -24,7 +24,9 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import stonesoup
-from stonesoup.dataassociator.neighbour import NearestNeighbour
+from stonesoup.dataassociator.neighbour import GNNWith2DAssignment, NearestNeighbour
+from stonesoup.dataassociator.probability import JPDA, PDA
+from stonesoup.hypothesiser.probability import PDAHypothesiser
 from stonesoup.deleter.error import CovarianceBasedDeleter
 from stonesoup.deleter.time import UpdateTimeDeleter, UpdateTimeStepsDeleter
 from stonesoup.hypothesiser.distance import DistanceHypothesiser
@@ -47,7 +49,12 @@ from stonesoup.types.hypothesis import SingleHypothesis
 from stonesoup.types.prediction import GaussianStatePrediction
 from stonesoup.types.state import GaussianState
 from stonesoup.types.track import Track
-from stonesoup.tracker.simple import MultiTargetTracker, SingleTargetTracker
+from stonesoup.tracker.simple import (
+    MultiTargetMixtureTracker,
+    MultiTargetTracker,
+    SingleTargetMixtureTracker,
+    SingleTargetTracker,
+)
 from stonesoup.types.update import GaussianStateUpdate
 from stonesoup.updater.kalman import (
     ExtendedKalmanUpdater,
@@ -194,10 +201,18 @@ def _association(idx, rs):
 
     hyps = []
     for tr in tracks:
-        mh = hypothesiser.hypothesise(tr, set(dets), scan)
+        mh = hypothesiser.hypothesise(tr, list(dets), scan)
         hyps.append([describe(h) for h in mh])
-    assoc = NearestNeighbour(hypothesiser).associate(set(tracks), set(dets), scan)
+    assoc = NearestNeighbour(hypothesiser).associate(list(tracks), list(dets), scan)
     chosen = [describe(assoc[tr]) for tr in tracks]
+    # Global nearest neighbour on the same problem. Stone Soup raises when no
+    # assignment avoids the forbidden pairs (an infinite missed distance with
+    # more tracks than detections); that is recorded as null.
+    try:
+        gassoc = GNNWith2DAssignment(hypothesiser).associate(list(tracks), list(dets), scan)
+        gnn_chosen = [describe(gassoc[tr]) for tr in tracks]
+    except RuntimeError:
+        gnn_chosen = None
     for per_track in hyps:
         if any(h["distance"] is None and h["det"] != -1 for h in per_track):
             raise _Retry()
@@ -206,7 +221,7 @@ def _association(idx, rs):
         "name": f"association_{idx:03d}", "filter": filt, "ndim": ndim, "transition": tdesc,
         "sensors": sdesc, "measure": measure_name, "missed_distance": number_or_null(missed),
         "include_all": include_all, "scan_time": scan_t, "tracks": tdescs, "detections": ddescs,
-        "hypotheses": hyps, "association": chosen,
+        "hypotheses": hyps, "association": chosen, "gnn": gnn_chosen,
     }
 
 
@@ -223,9 +238,13 @@ def association(out, n=120):
     scenarios = [association_scenario(i) for i in range(n)]
     n_dets = sum(len(s["detections"]) for s in scenarios)
     n_missed = sum(1 for s in scenarios for a in s["association"] if a["det"] == -1)
+    n_gnn_infeasible = sum(s["gnn"] is None for s in scenarios)
+    n_gnn_differs = sum(s["gnn"] is not None and [a["det"] for a in s["gnn"]] != [a["det"] for a in s["association"]]
+                        for s in scenarios)
     _write(out, "association.json", {"scenarios": scenarios})
     print(f"association.json: {n} scenarios, {n_dets} detections, "
-          f"{sum(len(s['tracks']) for s in scenarios)} tracks ({n_missed} left unassociated)")
+          f"{sum(len(s['tracks']) for s in scenarios)} tracks ({n_missed} left unassociated); "
+          f"GNN: {n_gnn_infeasible} infeasible, {n_gnn_differs} differ from nearest neighbour")
 
 
 
@@ -528,6 +547,27 @@ class _BestCandidateInitiator:
         return getattr(self.inner, name)
 
 
+def _canonical(tracks, detections):
+    """Tracks and detections in a fixed order. Stone Soup hands its associators
+    sets, whose iteration order varies from run to run; it changes nothing but
+    the order of floating-point sums, so fixing it makes the output reproducible."""
+    tracks = sorted(tracks, key=lambda t: flat(t.states[0].state_vector) + [len(t.states)])
+    detections = sorted(detections, key=lambda d: flat(d.state_vector))
+    return tracks, detections
+
+
+class OrderedPDA(PDA):
+    def associate(self, tracks, detections, timestamp, **kwargs):
+        tracks, detections = _canonical(tracks, detections)
+        return super().associate(tracks, detections, timestamp, **kwargs)
+
+
+class OrderedJPDA(JPDA):
+    def associate(self, tracks, detections, timestamp, **kwargs):
+        tracks, detections = _canonical(tracks, detections)
+        return super().associate(tracks, detections, timestamp, **kwargs)
+
+
 def _track_summary(tr):
     last = tr.states[-1]
     return {"first_mean": flat(tr.states[0].state_vector), "n_states": len(tr.states),
@@ -541,6 +581,16 @@ def _track_summary(tr):
 def trackers(out, n=60):
     """Stone Soup's MultiTargetTracker and SingleTargetTracker on recorded
     streams with clutter and missed detections, scan by scan."""
+    trackers_with(out, n, NearestNeighbour, "trackers.json", "nn")
+
+
+def trackers_with(out, n, associator_cls, filename, associator_name, mixture=None):
+    """The tracker scenarios, with the given data-association algorithm used both
+    by the tracker and by the initiator's tentative tracks.
+
+    With mixture="pda" or "jpda" the tracker is instead Stone Soup's mixture
+    tracker over a PDA/JPDA associator (the initiator still uses
+    `associator_cls`, since it needs single hypotheses)."""
     scenarios, n_scans_total, n_track_scans, max_tracks = [], 0, 0, 0
     for idx in range(n):
         rs = np.random.RandomState(11_000_000 + idx)
@@ -555,14 +605,15 @@ def trackers(out, n=60):
             sd = {"type": "linear_gaussian", "mapping": [0, 2], "noise_covar": noise.tolist()}
             pos = np.zeros(2)
         n_scans = int(rs.randint(20, 31))
+        stream_pd = float(rs.choice([0.8, 0.9, 1.0]))
+        stream_clutter = float(rs.choice([0.5, 1.5]))
         cv, q, scans = _multi_target_stream(rs, nonlinear, sensor, pos, n_scans,
-                                            pd=float(rs.choice([0.8, 0.9, 1.0])),
-                                            clutter_rate=float(rs.choice([0.5, 1.5])))
+                                            pd=stream_pd, clutter_rate=stream_clutter)
         filt = "extended" if nonlinear else "kalman"
         predictor = ExtendedKalmanPredictor(cv) if nonlinear else KalmanPredictor(cv)
         updater = ExtendedKalmanUpdater(sensor) if nonlinear else KalmanUpdater(sensor)
         gate = float(rs.choice([3.0, 4.0, 6.0]))
-        assoc = NearestNeighbour(DistanceHypothesiser(predictor, updater, Mahalanobis(), missed_distance=gate))
+        assoc = associator_cls(DistanceHypothesiser(predictor, updater, Mahalanobis(), missed_distance=gate))
 
         # Initiator: confirm after min_points; tentative tracks pruned by steps.
         hold_steps = int(rs.randint(1, 4))
@@ -571,7 +622,7 @@ def trackers(out, n=60):
         prior = GaussianState(np.zeros((4, 1)), np.diag([0.0, vv, 0.0, vv]), timestamp=START)
         initiator = MultiMeasurementInitiator(
             prior, UpdateTimeStepsDeleter(time_steps_since_update=hold_steps),
-            NearestNeighbour(DistanceHypothesiser(predictor, updater, Mahalanobis(), missed_distance=gate)),
+            associator_cls(DistanceHypothesiser(predictor, updater, Mahalanobis(), missed_distance=gate)),
             updater, measurement_model=sensor, min_points=min_points, updates_only=True)
 
         # Main deleter: steps without update, or covariance growth.
@@ -583,8 +634,26 @@ def trackers(out, n=60):
             deleter = CovarianceBasedDeleter(covar_trace_thresh=thr, mapping=[0, 2])
             ddesc = {"type": "covariance", "threshold": thr, "mapping": [0, 2]}
 
-        cls = SingleTargetTracker if kind == "single" else MultiTargetTracker
-        tracker = cls(initiator=initiator, deleter=deleter, detector=None, data_associator=assoc, updater=updater)
+        mix_desc = None
+        if mixture:
+            # PDA/JPDA parameters come from their own generator so that the
+            # draws above (and hence the other tracker files) are unchanged.
+            mrs = np.random.RandomState(17_000_000 + idx)
+            pg = float(mrs.choice([0.95, 0.99]))
+            est_density = bool(mrs.rand() < 0.5)
+            # Clutter is uniform over the observed region (lines in _multi_target_stream).
+            area = 2 * np.pi * 380.0 if nonlinear else 120.0 * 120.0
+            density = None if est_density else float(stream_clutter / area)
+            mix_desc = {"kind": mixture, "pd": min(stream_pd, 0.95), "pg": pg, "clutter": density}
+            hyp = PDAHypothesiser(predictor, updater, clutter_spatial_density=density,
+                                  prob_detect=mix_desc["pd"], prob_gate=pg)
+            mixture_assoc = (OrderedJPDA if mixture == "jpda" else OrderedPDA)(hyp)
+            cls = SingleTargetMixtureTracker if kind == "single" else MultiTargetMixtureTracker
+            tracker = cls(initiator=initiator, deleter=deleter, detector=None,
+                          data_associator=mixture_assoc, updater=updater)
+        else:
+            cls = SingleTargetTracker if kind == "single" else MultiTargetTracker
+            tracker = cls(initiator=initiator, deleter=deleter, detector=None, data_associator=assoc, updater=updater)
         if kind == "single":
             tracker.initiator = _BestCandidateInitiator(initiator)
 
@@ -599,13 +668,14 @@ def trackers(out, n=60):
             max_tracks = max(max_tracks, len(summaries))
         n_scans_total += len(scans)
         scenarios.append({
-            "name": f"tracker_{idx:03d}", "kind": kind, "filter": {"type": filt}, "q": q, "sensor": sd,
+            "name": f"tracker_{idx:03d}", "kind": kind, "associator": associator_name,
+            "filter": {"type": filt}, "q": q, "sensor": sd,
             "gate": gate, "deleter": ddesc, "init": {"min_points": min_points, "hold_steps": hold_steps,
                                                        "prior_velocity_var": vv},
-            "scans": scan_out, "expected": expected,
+            "scans": scan_out, "expected": expected, **({"mixture": mix_desc} if mix_desc else {}),
         })
-    _write(out, "trackers.json", {"scenarios": scenarios})
-    print(f"trackers.json: {n} scenarios, {n_scans_total} scans, {n_track_scans} track-scans compared "
+    _write(out, filename, {"scenarios": scenarios})
+    print(f"{filename}: {n} scenarios, {n_scans_total} scans, {n_track_scans} track-scans compared "
           f"(up to {max_tracks} tracks at once)")
 
 

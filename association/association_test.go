@@ -2,6 +2,7 @@ package association_test
 
 import (
 	"math"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -395,4 +396,162 @@ func TestNearestNeighbourDoesNotMutateTracks(t *testing.T) {
 	if tr.Len() != n || !mat.Equal(tr.Last().Mean, before.Mean) || !mat.Equal(tr.Last().Covar, before.Covar) {
 		t.Error("association must not modify tracks; the tracker does that")
 	}
+}
+
+// --- global nearest neighbour ---------------------------------------------
+
+func gnn(t testing.TB, r rig, gate float64) *association.GNN {
+	t.Helper()
+	h, err := association.NewDistanceHypothesiser(r.pred, r.upd, association.Mahalanobis{}, gate, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := association.NewGNN(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// The configuration on which greedy nearest neighbour is fooled (see
+// TestNearestNeighbourIsGreedyNotOptimal): global assignment must find the
+// pairing with the smaller total.
+func TestGNNFindsTheOptimalPairing(t *testing.T) {
+	r := newRig(t, 0.01, 1)
+	a, b := trackAt(t, "A", 0, 0), trackAt(t, "B", 2, 0)
+	dets := []state.Detection{det(t, 0.9, 0), det(t, -1.4, 0)}
+
+	greedy, err := nn(t, r, math.Inf(1)).Associate([]*state.Track{a, b}, dets, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optimal, err := gnn(t, r, math.Inf(1)).Associate([]*state.Track{a, b}, dets, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optimal[0].Hypothesis.Detection != &dets[1] || optimal[1].Hypothesis.Detection != &dets[0] {
+		t.Fatalf("GNN should pair A with d2 and B with d1; got A→%v B→%v", optimal[0].Hypothesis.Detection, optimal[1].Hypothesis.Detection)
+	}
+	total := func(as []association.Association) float64 {
+		var s float64
+		for _, x := range as {
+			s += x.Hypothesis.Distance
+		}
+		return s
+	}
+	if !(total(optimal) < total(greedy)) {
+		t.Errorf("GNN total %v should beat greedy %v here", total(optimal), total(greedy))
+	}
+}
+
+// A track whose only candidates are worse than the gate is left unassigned
+// rather than forced onto a bad detection.
+func TestGNNLeavesTracksUnassignedBeyondTheGate(t *testing.T) {
+	r := newRig(t, 0.01, 1)
+	tracks := []*state.Track{trackAt(t, "A", 0, 0), trackAt(t, "B", 40, 40)}
+	dets := []state.Detection{det(t, 0.3, 0.1)}
+	got, err := gnn(t, r, association.MahalanobisGate(2, 0.99)).Associate(tracks, dets, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Hypothesis.Missed() || !got[1].Hypothesis.Missed() {
+		t.Errorf("A should take the detection and B should coast; got A missed=%v B missed=%v",
+			got[0].Hypothesis.Missed(), got[1].Hypothesis.Missed())
+	}
+}
+
+// When two tracks both gate a single detection, the nearer one takes it and
+// the other coasts: one detection serves only one track.
+func TestGNNGivesASharedDetectionToTheNearerTrack(t *testing.T) {
+	r := newRig(t, 0.01, 1)
+	a, b := trackAt(t, "A", 0, 0), trackAt(t, "B", 2.5, 0)
+	dets := []state.Detection{det(t, 1.2, 0)} // 1.2 from A, 1.3 from B
+	got, err := gnn(t, r, association.MahalanobisGate(2, 0.99)).Associate([]*state.Track{a, b}, dets, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Hypothesis.Missed() || !got[1].Hypothesis.Missed() {
+		t.Errorf("A (nearer) should take the detection and B coast; A missed=%v, B missed=%v",
+			got[0].Hypothesis.Missed(), got[1].Hypothesis.Missed())
+	}
+}
+
+// With an infinite gate the missed-detection option is unavailable, so more
+// tracks than detections cannot be assigned: an error, as in Stone Soup.
+func TestGNNInfiniteGateWithTooFewDetectionsIsInfeasible(t *testing.T) {
+	r := newRig(t, 0.01, 1)
+	tracks := []*state.Track{trackAt(t, "A", 0, 0), trackAt(t, "B", 5, 0)}
+	if _, err := gnn(t, r, math.Inf(1)).Associate(tracks, []state.Detection{det(t, 1, 0)}, epoch); err == nil {
+		t.Error("two tracks, one detection, no gate: want an infeasibility error")
+	}
+	// With a finite gate the same problem is fine.
+	if _, err := gnn(t, r, association.MahalanobisGate(2, 0.99)).Associate(tracks, []state.Detection{det(t, 1, 0)}, epoch); err != nil {
+		t.Errorf("finite gate: %v", err)
+	}
+}
+
+func TestGNNEdgeCases(t *testing.T) {
+	r := newRig(t, 0.01, 1)
+	g := gnn(t, r, 3)
+	if got, err := g.Associate(nil, []state.Detection{det(t, 0, 0)}, epoch); err != nil || len(got) != 0 {
+		t.Errorf("no tracks: %v, %v", got, err)
+	}
+	tracks := []*state.Track{trackAt(t, "A", 0, 0)}
+	if got, err := g.Associate(tracks, nil, epoch); err != nil || len(got) != 1 || !got[0].Hypothesis.Missed() {
+		t.Errorf("no detections: %v, %v", got, err)
+	}
+	if _, err := association.NewGNN(nil); err == nil {
+		t.Error("nil hypothesiser: want error")
+	}
+}
+
+// Global assignment can never have a larger total cost than greedy; check it on
+// many random problems, counting the missed-detection cost, and that it
+// produces a valid assignment (no detection used twice).
+func TestGNNNeverWorseThanGreedy(t *testing.T) {
+	r := newRig(t, 0.05, 2)
+	rng := rand.New(rand.NewPCG(5, 6))
+	gate := association.MahalanobisGate(2, 0.99)
+	better := 0
+	for trial := 0; trial < 400; trial++ {
+		nt, nd := 1+rng.IntN(5), rng.IntN(7)
+		var tracks []*state.Track
+		for i := 0; i < nt; i++ {
+			tracks = append(tracks, trackAt(t, "t", rng.Float64()*8, rng.Float64()*8))
+		}
+		var dets []state.Detection
+		for i := 0; i < nd; i++ {
+			dets = append(dets, det(t, rng.Float64()*8, rng.Float64()*8))
+		}
+		cost := func(as []association.Association) float64 {
+			seen := map[*state.Detection]bool{}
+			var s float64
+			for _, a := range as {
+				if d := a.Hypothesis.Detection; d != nil {
+					if seen[d] {
+						t.Fatalf("trial %d: detection used twice", trial)
+					}
+					seen[d] = true
+				}
+				s += a.Hypothesis.Distance
+			}
+			return s
+		}
+		g, err := gnn(t, r, gate).Associate(tracks, dets, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := nn(t, r, gate).Associate(tracks, dets, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cg, cn := cost(g), cost(n)
+		if cg > cn+1e-9 {
+			t.Fatalf("trial %d: GNN total %v exceeds greedy %v", trial, cg, cn)
+		}
+		if cg < cn-1e-9 {
+			better++
+		}
+	}
+	t.Logf("GNN beat greedy on %d of 400 random problems and never lost", better)
 }

@@ -48,6 +48,9 @@ type AssocScenario struct {
 	Detections     []AssocDetection       `json:"detections"`
 	Hypotheses     [][]AssocHypothesis    `json:"hypotheses"`
 	Association    []AssocHypothesis      `json:"association"`
+	// GNN is Stone Soup's global-nearest-neighbour choice for each track, or
+	// nil if Stone Soup found the problem infeasible.
+	GNN []AssocHypothesis `json:"gnn"`
 }
 
 // AssocTrack is a track's single state at t=0.
@@ -196,13 +199,15 @@ type TrackerFile struct {
 // TrackerScenario is a recorded stream and the tracks Stone Soup's tracker held
 // after each scan.
 type TrackerScenario struct {
-	Name    string      `json:"name"`
-	Kind    string      `json:"kind"` // "multi" or "single"
-	Filter  SweepFilter `json:"filter"`
-	Q       float64     `json:"q"`
-	Sensor  SweepSensor `json:"sensor"`
-	Gate    float64     `json:"gate"`
-	Deleter struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"` // "multi" or "single"
+	// Associator is "nn" (nearest neighbour; also when absent) or "gnn".
+	Associator string      `json:"associator"`
+	Filter     SweepFilter `json:"filter"`
+	Q          float64     `json:"q"`
+	Sensor     SweepSensor `json:"sensor"`
+	Gate       float64     `json:"gate"`
+	Deleter    struct {
 		Type      string  `json:"type"` // "steps" or "covariance"
 		N         int     `json:"n"`
 		Threshold float64 `json:"threshold"`
@@ -213,6 +218,14 @@ type TrackerScenario struct {
 		HoldSteps        int     `json:"hold_steps"`
 		PriorVelocityVar float64 `json:"prior_velocity_var"`
 	} `json:"init"`
+	// Mixture, when present, says the tracker used probabilistic association:
+	// Stone Soup's mixture trackers over PDA or JPDA.
+	Mixture *struct {
+		Kind    string   `json:"kind"` // "pda" or "jpda"
+		PD      float64  `json:"pd"`
+		PG      float64  `json:"pg"`
+		Clutter *float64 `json:"clutter"` // null: estimated
+	} `json:"mixture"`
 	Scans    []MMScan `json:"scans"`
 	Expected []struct {
 		Tracks []TrackSummary `json:"tracks"`
@@ -230,4 +243,125 @@ type TrackSummary struct {
 		Covar  [][]float64 `json:"covar"`
 		Update bool        `json:"update"`
 	} `json:"last"`
+}
+
+// Phase4Dir returns the absolute path of testdata/phase4.
+func Phase4Dir() string {
+	_, file, _, _ := runtime.Caller(0)
+	return filepath.Join(filepath.Dir(file), "..", "..", "testdata", "phase4")
+}
+
+// LoadPhase4 decodes testdata/phase4/<name>.json into v.
+func LoadPhase4(name string, v any) error {
+	b, err := os.ReadFile(filepath.Join(Phase4Dir(), name+".json"))
+	if err != nil {
+		return fmt.Errorf("load phase4 %q: %w", name, err)
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("decode phase4 %q: %w", name, err)
+	}
+	return nil
+}
+
+// AssignFile is testdata/phase4/assign.json: SciPy's answers on random cost
+// matrices.
+type AssignFile struct {
+	SciPyVer string       `json:"scipy_version"`
+	Cases    []AssignCase `json:"cases"`
+}
+
+// AssignCase is one cost matrix (null entries are +Inf) and SciPy's solution.
+type AssignCase struct {
+	Cost       [][]*float64 `json:"cost"`
+	Feasible   bool         `json:"feasible"`
+	Ties       bool         `json:"ties"` // integer costs: only the total is comparable
+	Assignment []int        `json:"assignment"`
+	Total      float64      `json:"total"`
+}
+
+// MetricsFile is testdata/phase4/metrics.json.
+type MetricsFile struct {
+	StoneSoupVer string        `json:"stonesoup_version"`
+	Cases        []MetricsCase `json:"cases"`
+}
+
+// MetricsCase is a pair of point sets and Stone Soup's OSPA and GOSPA.
+type MetricsCase struct {
+	Est     [][]float64 `json:"est"`
+	Truth   [][]float64 `json:"truth"`
+	Mapping []int       `json:"mapping"` // nil: all components
+	C       float64     `json:"c"`
+	P       float64     `json:"p"`
+	OSPA    float64     `json:"ospa"`
+	GOSPA   struct {
+		Distance     float64 `json:"distance"`
+		Localisation float64 `json:"localisation"`
+		Missed       float64 `json:"missed"`
+		False        float64 `json:"false"`
+	} `json:"gospa"`
+	Assignment []int `json:"assignment"`
+}
+
+// CrossingFile is testdata/phase4/crossing.json.
+type CrossingFile struct {
+	StoneSoupVer string             `json:"stonesoup_version"`
+	Scenarios    []CrossingScenario `json:"scenarios"`
+}
+
+// CrossingScenario is a recorded crossing-target stream with the OSPA and GOSPA
+// series Stone Soup's trackers scored, for nearest neighbour ("nn") and global
+// nearest neighbour ("gnn").
+type CrossingScenario struct {
+	Name     string                     `json:"name"`
+	Q        float64                    `json:"q"`
+	Sensor   SweepSensor                `json:"sensor"`
+	Gate     float64                    `json:"gate"`
+	C        float64                    `json:"c"`
+	NTargets int                        `json:"n_targets"`
+	Scans    []MMScan                   `json:"scans"`
+	Truth    [][][]float64              `json:"truth"` // [scan][target] → [x, y]
+	Results  map[string][]CrossingScore `json:"results"`
+}
+
+// CrossingScore is Stone Soup's score of one scan.
+type CrossingScore struct {
+	NTracks      int     `json:"n_tracks"`
+	OSPA         float64 `json:"ospa"`  // p = 1
+	GOSPA        float64 `json:"gospa"` // p = 2
+	Missed       float64 `json:"missed"`
+	False        float64 `json:"false"`
+	Localisation float64 `json:"localisation"`
+}
+
+// ProbFile is testdata/phase4/prob.json.
+type ProbFile struct {
+	StoneSoupVer string         `json:"stonesoup_version"`
+	Scenarios    []ProbScenario `json:"scenarios"`
+}
+
+// ProbScenario is one probabilistic association problem: Stone Soup's PDA
+// hypothesiser weights for every track, and the weights PDA and JPDA assign.
+type ProbScenario struct {
+	Name       string                 `json:"name"`
+	Filter     SweepFilter            `json:"filter"`
+	NDim       int                    `json:"ndim"`
+	Transition []SweepAxis            `json:"transition"`
+	Sensors    map[string]SweepSensor `json:"sensors"`
+	PD         float64                `json:"pd"`
+	PG         float64                `json:"pg"`
+	Clutter    *float64               `json:"clutter"` // null: estimated from the validation region
+	IncludeAll bool                   `json:"include_all"`
+	ScanTime   float64                `json:"scan_time"`
+	Tracks     []AssocTrack           `json:"tracks"`
+	Detections []AssocDetection       `json:"detections"`
+	Hypotheses [][]ProbHypothesis     `json:"hypotheses"`
+	PDA        [][]ProbHypothesis     `json:"pda"`
+	JPDA       [][]ProbHypothesis     `json:"jpda"`
+}
+
+// ProbHypothesis is a hypothesis with its probability: the index of its
+// detection (−1 for a missed detection) and its weight.
+type ProbHypothesis struct {
+	Det    int     `json:"det"`
+	Weight float64 `json:"weight"`
 }

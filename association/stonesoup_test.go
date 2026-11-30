@@ -52,6 +52,22 @@ func TestAssociationMatchesStoneSoup(t *testing.T) {
 	if err := fixtures.LoadPhase3("association", &file); err != nil {
 		t.Fatal(err)
 	}
+	checkAssociationFile(t, file)
+}
+
+// TestDenseGNNMatchesStoneSoup replays problems built to make tracks compete
+// for detections, on which greedy and global assignment often disagree: the
+// real test of whether the global optimum is found.
+func TestDenseGNNMatchesStoneSoup(t *testing.T) {
+	var file fixtures.AssocFile
+	if err := fixtures.LoadPhase4("gnn", &file); err != nil {
+		t.Fatal(err)
+	}
+	checkAssociationFile(t, file)
+}
+
+func checkAssociationFile(t *testing.T, file fixtures.AssocFile) {
+	t.Helper()
 
 	// Distances are 1e-9 for Kalman/extended and 1e-8 for unscented, as for the
 	// filters themselves; the Go distance solves through a Cholesky factor while
@@ -59,6 +75,7 @@ func TestAssociationMatchesStoneSoup(t *testing.T) {
 	tol := map[string]float64{"kalman": 1e-9, "extended": 1e-9, "unscented": 1e-8}
 	worst := map[string]float64{}
 	var nTracks, nHyps, nGated int
+	var gnnCompared, gnnInfeasible, gnnDiffers, gnnIdentical, gnnTied int
 
 	for _, sc := range file.Scenarios {
 		tm, err := fixtures.BuildTransition(sc.Transition)
@@ -159,6 +176,53 @@ func TestAssociationMatchesStoneSoup(t *testing.T) {
 				t.Errorf("%s track %d: nearest neighbour chose detection %d, Stone Soup chose %d", sc.Name, ti, gi, wi)
 			}
 		}
+
+		// Global nearest neighbour on the same problem.
+		gnn, err := association.NewGNN(hyp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gchosen, gerr := gnn.Associate(tracks, dets, secs(sc.ScanTime))
+		switch {
+		case sc.GNN == nil:
+			gnnInfeasible++
+			if gerr == nil {
+				t.Errorf("%s: Stone Soup found the GNN problem infeasible, Go returned an assignment", sc.Name)
+			}
+		case gerr != nil:
+			t.Errorf("%s: GNN: %v (Stone Soup found an assignment)", sc.Name, gerr)
+		default:
+			gnnCompared++
+			// A global optimum need not be unique (equal totals can be reached by
+			// different pairings, e.g. when costs are additive in track and
+			// detection), so the criterion is equal total cost; identical choices
+			// are additionally required when the optimum is unique, which we
+			// cannot tell from here, so they are only counted.
+			var goTotal, ssTotal float64
+			identical := true
+			for ti, a := range gchosen {
+				if indexOf(a.Hypothesis) != sc.GNN[ti].Det {
+					identical = false
+				}
+				goTotal += a.Hypothesis.Distance
+				ssTotal += sc.GNN[ti].Dist()
+			}
+			if dev(goTotal, ssTotal) > 100*tol[sc.Filter.Type] {
+				t.Errorf("%s: GNN total cost %.12g, Stone Soup %.12g: Go's assignment is %s",
+					sc.Name, goTotal, ssTotal, map[bool]string{true: "cheaper", false: "more expensive"}[goTotal < ssTotal])
+			}
+			if identical {
+				gnnIdentical++
+			} else {
+				gnnTied++
+			}
+			for ti, a := range gchosen {
+				if indexOf(a.Hypothesis) != indexOf(chosen[ti].Hypothesis) {
+					gnnDiffers++
+					break
+				}
+			}
+		}
 	}
 
 	kinds := make([]string, 0, len(worst))
@@ -168,7 +232,149 @@ func TestAssociationMatchesStoneSoup(t *testing.T) {
 	sort.Strings(kinds)
 	t.Logf("%d scenarios, %d tracks, %d hypotheses (%d with a detection), Stone Soup %s",
 		len(file.Scenarios), nTracks, nHyps, nGated, file.StoneSoupVer)
+	t.Logf("GNN: %d scenarios reach Stone Soup's optimal total cost (%d with the identical assignment, %d a different but equally optimal one; in %d the optimum differs from greedy nearest neighbour); %d infeasible ones reported infeasible",
+		gnnCompared, gnnIdentical, gnnTied, gnnDiffers, gnnInfeasible)
 	for _, k := range kinds {
 		t.Logf("  %-9s worst distance deviation %.2e (tolerance %g)", k, worst[k], tol[k])
+	}
+}
+
+// TestProbabilisticAssociationMatchesStoneSoup replays problems on which
+// several tracks compete for a few detections. For each track it compares the
+// PDA hypothesiser's weights, then PDA's and JPDA's weights, which for JPDA are
+// the marginals of the joint association events. Weights are probabilities, so
+// the comparison is absolute.
+func TestProbabilisticAssociationMatchesStoneSoup(t *testing.T) {
+	var file fixtures.ProbFile
+	if err := fixtures.LoadPhase4("prob", &file); err != nil {
+		t.Fatal(err)
+	}
+	tol := map[string]float64{"kalman": 1e-11, "extended": 1e-11, "unscented": 1e-10}
+	worst := map[string]float64{}
+	var nTracks, nWeights, jpdaMoved, withDensity, estimated, withAll int
+
+	for _, sc := range file.Scenarios {
+		tm, err := fixtures.BuildTransition(sc.Transition)
+		if err != nil {
+			t.Fatalf("%s: %v", sc.Name, err)
+		}
+		sensors := map[string]models.MeasurementModel{}
+		for name, d := range sc.Sensors {
+			if sensors[name], err = fixtures.BuildSensor(sc.NDim, d); err != nil {
+				t.Fatalf("%s: %v", sc.Name, err)
+			}
+		}
+		pred, upd, err := fixtures.BuildFilter(sc.Filter, tm, sensors["A"])
+		if err != nil {
+			t.Fatalf("%s: %v", sc.Name, err)
+		}
+		cfg := association.PDAConfig{PDetect: sc.PD, PGate: sc.PG, IncludeAll: sc.IncludeAll}
+		if sc.Clutter != nil {
+			cfg.ClutterDensity = *sc.Clutter
+			withDensity++
+		} else {
+			estimated++
+		}
+		if sc.IncludeAll {
+			withAll++
+		}
+		hyp, err := association.NewPDAHypothesiser(pred, upd, cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", sc.Name, err)
+		}
+		pda, _ := association.NewPDA(hyp)
+		jpda, err := association.NewJPDA(hyp, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var tracks []*state.Track
+		for i, tr := range sc.Tracks {
+			gs, err := state.NewGaussianState(mat.NewVecDense(len(tr.Mean), tr.Mean),
+				mat.NewSymDense(len(tr.Mean), flatRows(tr.Covar)), secs(0))
+			if err != nil {
+				t.Fatalf("%s track %d: %v", sc.Name, i, err)
+			}
+			tracks = append(tracks, state.NewTrack(fmt.Sprintf("t%d", i), gs, true))
+		}
+		dets := make([]state.Detection, len(sc.Detections))
+		for i, d := range sc.Detections {
+			if dets[i], err = state.NewDetection(mat.NewVecDense(len(d.Z), d.Z), secs(d.T), sensors[d.Sensor]); err != nil {
+				t.Fatalf("%s detection %d: %v", sc.Name, i, err)
+			}
+		}
+		now := secs(sc.ScanTime)
+
+		check := func(what string, ti int, got []association.Weighted, want []fixtures.ProbHypothesis) {
+			if len(got) != len(want) {
+				t.Errorf("%s track %d %s: %d hypotheses, Stone Soup has %d", sc.Name, ti, what, len(got), len(want))
+				return
+			}
+			var sum float64
+			for k := range want {
+				gd := -1
+				if d := got[k].Hypothesis.Detection; d != nil {
+					for i := range dets {
+						if d == &dets[i] {
+							gd = i
+						}
+					}
+				}
+				if gd != want[k].Det {
+					t.Errorf("%s track %d %s hypothesis %d: detection %d, Stone Soup has %d", sc.Name, ti, what, k, gd, want[k].Det)
+					continue
+				}
+				nWeights++
+				sum += got[k].Weight
+				d := math.Abs(got[k].Weight - want[k].Weight)
+				if d > worst[sc.Filter.Type] {
+					worst[sc.Filter.Type] = d
+				}
+				if d > tol[sc.Filter.Type] {
+					t.Errorf("%s track %d %s hypothesis %d (detection %d): weight %.15g, Stone Soup %.15g (difference %.2g, tolerance %g)",
+						sc.Name, ti, what, k, gd, got[k].Weight, want[k].Weight, d, tol[sc.Filter.Type])
+				}
+			}
+			if math.Abs(sum-1) > 1e-12 {
+				t.Errorf("%s track %d %s: weights sum to %.15g", sc.Name, ti, what, sum)
+			}
+		}
+
+		for ti, tr := range tracks {
+			got, err := hyp.HypothesiseWeighted(tr, dets, now)
+			if err != nil {
+				t.Fatalf("%s track %d: %v", sc.Name, ti, err)
+			}
+			nTracks++
+			check("hypothesiser", ti, got, sc.Hypotheses[ti])
+		}
+		pa, err := pda.AssociateMixture(tracks, dets, now)
+		if err != nil {
+			t.Fatalf("%s: PDA: %v", sc.Name, err)
+		}
+		ja, err := jpda.AssociateMixture(tracks, dets, now)
+		if err != nil {
+			t.Fatalf("%s: JPDA: %v", sc.Name, err)
+		}
+		for ti := range tracks {
+			if pa[ti].Track != tracks[ti] || ja[ti].Track != tracks[ti] {
+				t.Errorf("%s: result %d is for the wrong track", sc.Name, ti)
+			}
+			check("PDA", ti, pa[ti].Hypotheses, sc.PDA[ti])
+			check("JPDA", ti, ja[ti].Hypotheses, sc.JPDA[ti])
+			for k := range pa[ti].Hypotheses {
+				if math.Abs(pa[ti].Hypotheses[k].Weight-ja[ti].Hypotheses[k].Weight) > 1e-3 {
+					jpdaMoved++
+					break
+				}
+			}
+		}
+	}
+	t.Logf("%d scenarios, %d tracks, %d weights agree with Stone Soup %s (worst absolute difference: kalman %.2g, extended %.2g, unscented %.2g)",
+		len(file.Scenarios), nTracks, nWeights, file.StoneSoupVer, worst["kalman"], worst["extended"], worst["unscented"])
+	t.Logf("%d scenarios with a given clutter density, %d estimated, %d with include_all; JPDA changed a track's weights by >1e-3 relative to PDA on %d tracks",
+		withDensity, estimated, withAll, jpdaMoved)
+	if jpdaMoved < nTracks/4 {
+		t.Errorf("JPDA differs from PDA on only %d of %d tracks: the scenarios do not exercise joint events", jpdaMoved, nTracks)
 	}
 }

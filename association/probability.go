@@ -1,0 +1,483 @@
+package association
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"time"
+
+	"gonum.org/v1/gonum/mat"
+
+	"github.com/younsihamza/tracking_library/filter"
+	"github.com/younsihamza/tracking_library/models"
+	"github.com/younsihamza/tracking_library/state"
+)
+
+// Weighted is a hypothesis with the probability that it is the true
+// explanation of the track's next measurement.
+type Weighted struct {
+	Hypothesis state.Hypothesis
+	Weight     float64
+}
+
+// MixtureAssociation is the outcome of probabilistic association for one track:
+// every candidate with its probability, instead of a single choice. The first
+// entry is always the missed-detection hypothesis, and the weights sum to 1. A
+// tracker updates the track with each candidate and merges the results in
+// proportion to these weights (see filter.ReduceMixture).
+type MixtureAssociation struct {
+	Track      *state.Track
+	Hypotheses []Weighted
+}
+
+// MixtureAssociator is the probabilistic counterpart of DataAssociator: PDA and
+// JPDA return a weighted set of hypotheses per track rather than one. The
+// result has one entry per input track, in the same order.
+type MixtureAssociator interface {
+	AssociateMixture(tracks []*state.Track, dets []state.Detection, t time.Time) ([]MixtureAssociation, error)
+}
+
+// WeightedHypothesiser lists the candidate explanations of one track's next
+// measurement with their probabilities. The first entry is the
+// missed-detection hypothesis, the weights are positive-or-zero and sum to 1,
+// and the detection hypotheses follow in the order of dets.
+type WeightedHypothesiser interface {
+	HypothesiseWeighted(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error)
+}
+
+// PDAConfig holds the parameters of the probabilistic data association
+// hypothesiser. There are no defaults: they are properties of the sensor and
+// the scene and should be chosen, not inherited.
+type PDAConfig struct {
+	// PDetect is the probability that the sensor detects a target that is
+	// present, in (0, 1].
+	PDetect float64
+	// PGate is the probability that a detection of the target falls inside the
+	// gate, in (0, 1). The gate is the chi-square quantile of the measurement
+	// dimension at this probability, applied to the squared Mahalanobis
+	// distance.
+	PGate float64
+	// ClutterDensity is the expected number of false detections per unit of
+	// measurement space. Zero means "estimate it": every validated detection
+	// but one is assumed to be clutter, which gives the parametric PDA of
+	// Bar-Shalom (the density is then validated count / gate volume). It must be
+	// given when IncludeAll is set.
+	ClutterDensity float64
+	// IncludeAll also returns detections outside the gate, with their weights.
+	// It needs a ClutterDensity.
+	IncludeAll bool
+}
+
+// PDAHypothesiser gives each of a track's candidate detections the probability
+// of being the target's measurement, as in Bar-Shalom's PDA. With likelihood
+// ratio ℓᵢ = N(zᵢ; ẑ, S)·P_D / λ, the weights are
+//
+//	βᵢ ∝ ℓᵢ        β₀ ∝ 1 − P_D·P_G
+//
+// normalised to sum to 1, where λ is the clutter density.
+type PDAHypothesiser struct {
+	predictor filter.Predictor
+	updater   filter.Updater
+	cfg       PDAConfig
+}
+
+var _ WeightedHypothesiser = (*PDAHypothesiser)(nil)
+
+// NewPDAHypothesiser validates cfg and returns a hypothesiser.
+func NewPDAHypothesiser(p filter.Predictor, u filter.Updater, cfg PDAConfig) (*PDAHypothesiser, error) {
+	switch {
+	case p == nil:
+		return nil, errors.New("association: nil predictor")
+	case u == nil:
+		return nil, errors.New("association: nil updater")
+	case !(cfg.PDetect > 0 && cfg.PDetect <= 1):
+		return nil, fmt.Errorf("association: PDetect must be in (0, 1], got %v", cfg.PDetect)
+	case !(cfg.PGate > 0 && cfg.PGate < 1):
+		return nil, fmt.Errorf("association: PGate must be in (0, 1), got %v", cfg.PGate)
+	case math.IsNaN(cfg.ClutterDensity) || math.IsInf(cfg.ClutterDensity, 0) || cfg.ClutterDensity < 0:
+		return nil, fmt.Errorf("association: ClutterDensity must be finite and ≥ 0, got %v", cfg.ClutterDensity)
+	case cfg.IncludeAll && cfg.ClutterDensity == 0:
+		return nil, errors.New("association: IncludeAll needs a ClutterDensity, which cannot be estimated from detections outside the gate")
+	}
+	return &PDAHypothesiser{predictor: p, updater: u, cfg: cfg}, nil
+}
+
+// HypothesiseWeighted implements WeightedHypothesiser. The hypotheses
+// reference the elements of dets, which must stay in place while they are in
+// use.
+//
+// A detection is evaluated against the track predicted to the detection's own
+// time. Its density is evaluated on the residual wrapped through the
+// measurement model, so bearings near ±π are not treated as far apart (Stone
+// Soup's density does not wrap).
+func (h *PDAHypothesiser) HypothesiseWeighted(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
+	if track == nil || track.Len() == 0 {
+		return nil, errors.New("association: empty track")
+	}
+	last := track.Last()
+
+	preds := map[time.Time]state.GaussianState{}
+	predict := func(at time.Time) state.GaussianState {
+		if p, ok := preds[at]; ok {
+			return p
+		}
+		p := h.predictor.Predict(last, at)
+		preds[at] = p
+		return p
+	}
+	measPreds := map[predictionKey]state.MeasurementPrediction{}
+
+	type candidate struct {
+		hyp    state.Hypothesis
+		logW   float64
+		logVol float64 // log of the validation region volume of its prediction
+	}
+	var cands []candidate
+	validated := 0
+	logPD := math.Log(h.cfg.PDetect)
+
+	for i := range dets {
+		det := &dets[i]
+		model := det.Model
+		if model == nil {
+			model = h.updater.DefaultModel()
+		}
+		pred := predict(det.Time)
+
+		var mp state.MeasurementPrediction
+		key := predictionKey{det.Time, model}
+		cacheable := reflect.TypeOf(model).Comparable()
+		cached := false
+		if cacheable {
+			mp, cached = measPreds[key]
+		}
+		if !cached {
+			mp = h.updater.PredictMeasurement(pred, model)
+			if cacheable {
+				measPreds[key] = mp
+			}
+		}
+
+		d2, logDet, err := gaussianTerms(mp, *det, model)
+		if err != nil {
+			return nil, fmt.Errorf("association: detection %d: %w", i, err)
+		}
+		dim := float64(mp.Mean.Len())
+		threshold := SquaredMahalanobisGate(mp.Mean.Len(), h.cfg.PGate)
+		gated := d2 <= threshold
+		if gated {
+			validated++
+		}
+		if !h.cfg.IncludeAll && !gated {
+			continue
+		}
+		logPDF := -0.5 * (logDet + d2 + dim*math.Log(2*math.Pi))
+		logW := logPDF + logPD
+		if h.cfg.ClutterDensity > 0 {
+			logW -= math.Log(h.cfg.ClutterDensity)
+		}
+		// log V, V = c_n · γ^(n/2) · sqrt|S|, c_n the volume of the unit ball.
+		logVol := 0.5*dim*math.Log(math.Pi) - lgamma(0.5*dim+1) + 0.5*dim*math.Log(threshold) + 0.5*logDet
+		mpCopy := mp
+		cands = append(cands, candidate{
+			hyp:    state.Hypothesis{Prediction: pred, Detection: det, MeasPred: &mpCopy},
+			logW:   logW,
+			logVol: logVol,
+		})
+	}
+
+	if h.cfg.ClutterDensity == 0 {
+		// Parametric PDA: λ = validated / V, so ℓ = pdf·P_D·V / validated.
+		for i := range cands {
+			cands[i].logW += cands[i].logVol - math.Log(float64(validated))
+		}
+	}
+
+	// Normalise in the log domain, so tiny densities (a detection far outside the
+	// gate, with IncludeAll) neither underflow nor overflow.
+	logMissed := math.Log1p(-h.cfg.PDetect * h.cfg.PGate)
+	maxLog := logMissed
+	for _, c := range cands {
+		maxLog = math.Max(maxLog, c.logW)
+	}
+	out := make([]Weighted, 0, len(cands)+1)
+	out = append(out, Weighted{Hypothesis: state.Hypothesis{Prediction: predict(t)}, Weight: math.Exp(logMissed - maxLog)})
+	total := out[0].Weight
+	for _, c := range cands {
+		w := math.Exp(c.logW - maxLog)
+		out = append(out, Weighted{Hypothesis: c.hyp, Weight: w})
+		total += w
+	}
+	if !(total > 0) || math.IsInf(total, 0) || math.IsNaN(total) {
+		return nil, errors.New("association: hypothesis weights are not finite")
+	}
+	for i := range out {
+		out[i].Weight /= total
+	}
+	return out, nil
+}
+
+// gaussianTerms returns the squared Mahalanobis distance of the detection from
+// the measurement prediction and log|S|, from one Cholesky factorisation.
+func gaussianTerms(mp state.MeasurementPrediction, det state.Detection, m models.MeasurementModel) (d2, logDet float64, err error) {
+	nu, err := innovation(mp, det, m)
+	if err != nil {
+		return 0, 0, err
+	}
+	var chol mat.Cholesky
+	if !chol.Factorize(mp.Covar) {
+		return 0, 0, errors.New("innovation covariance is not positive definite")
+	}
+	var sol mat.VecDense
+	if err := chol.SolveVecTo(&sol, nu); err != nil {
+		return 0, 0, fmt.Errorf("solving with the innovation covariance: %w", err)
+	}
+	return mat.Dot(nu, &sol), chol.LogDet(), nil
+}
+
+func lgamma(x float64) float64 {
+	v, _ := math.Lgamma(x)
+	return v
+}
+
+// PDA is probabilistic data association: each track is considered on its own,
+// and keeps every gated detection as a weighted possibility. It ignores that
+// two tracks may be competing for the same detection, which is what JPDA adds;
+// PDA is the right choice for a single target in clutter, or for targets far
+// enough apart that their gates do not overlap.
+type PDA struct {
+	hypothesiser WeightedHypothesiser
+}
+
+var _ MixtureAssociator = (*PDA)(nil)
+
+// NewPDA returns a PDA associator that gets its weights from h.
+func NewPDA(h WeightedHypothesiser) (*PDA, error) {
+	if h == nil {
+		return nil, errors.New("association: nil hypothesiser")
+	}
+	return &PDA{hypothesiser: h}, nil
+}
+
+// AssociateMixture implements MixtureAssociator.
+func (p *PDA) AssociateMixture(tracks []*state.Track, dets []state.Detection, t time.Time) ([]MixtureAssociation, error) {
+	out := make([]MixtureAssociation, len(tracks))
+	for i, tr := range tracks {
+		hs, err := p.hypothesiser.HypothesiseWeighted(tr, dets, t)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkWeighted(hs); err != nil {
+			return nil, err
+		}
+		out[i] = MixtureAssociation{Track: tr, Hypotheses: hs}
+	}
+	return out, nil
+}
+
+func checkWeighted(hs []Weighted) error {
+	if len(hs) == 0 || !hs[0].Hypothesis.Missed() {
+		return errors.New("association: the first weighted hypothesis must be the missed detection")
+	}
+	return nil
+}
+
+// DefaultMaxJointHypotheses bounds the number of joint events JPDA enumerates
+// in one cluster of interacting tracks when no limit is given.
+const DefaultMaxJointHypotheses = 1 << 20
+
+// ErrTooManyHypotheses is returned by JPDA when a cluster of interacting
+// tracks has more joint association events than the configured limit.
+var ErrTooManyHypotheses = errors.New("association: too many joint hypotheses")
+
+// JPDA is joint probabilistic data association. Like PDA it keeps every gated
+// detection as a weighted possibility for each track, but the weights are the
+// marginals of the probability of joint events in which no detection is
+// claimed by two tracks. When two tracks' gates overlap, a detection that one
+// of them explains well is therefore worth less to the other, which PDA cannot
+// express.
+//
+// The joint events are enumerated exactly, cluster by cluster: tracks that
+// share no candidate detection are independent, so only tracks that compete
+// are enumerated together. The cost grows exponentially with the size of a
+// cluster (a handful of tracks in a few tens of detections is cheap; a dense
+// cluster of a dozen is not), which is what MaxJoint guards against.
+type JPDA struct {
+	hypothesiser WeightedHypothesiser
+	maxJoint     int
+}
+
+var _ MixtureAssociator = (*JPDA)(nil)
+
+// NewJPDA returns a JPDA associator that gets its single-track weights from h.
+// maxJoint bounds the joint events enumerated per cluster; zero means
+// DefaultMaxJointHypotheses. AssociateMixture returns ErrTooManyHypotheses when
+// a cluster exceeds it, rather than running for an unbounded time.
+func NewJPDA(h WeightedHypothesiser, maxJoint int) (*JPDA, error) {
+	if h == nil {
+		return nil, errors.New("association: nil hypothesiser")
+	}
+	if maxJoint < 0 {
+		return nil, fmt.Errorf("association: negative maxJoint %d", maxJoint)
+	}
+	if maxJoint == 0 {
+		maxJoint = DefaultMaxJointHypotheses
+	}
+	return &JPDA{hypothesiser: h, maxJoint: maxJoint}, nil
+}
+
+// AssociateMixture implements MixtureAssociator.
+func (j *JPDA) AssociateMixture(tracks []*state.Track, dets []state.Detection, t time.Time) ([]MixtureAssociation, error) {
+	hyps := make([][]Weighted, len(tracks))
+	for i, tr := range tracks {
+		hs, err := j.hypothesiser.HypothesiseWeighted(tr, dets, t)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkWeighted(hs); err != nil {
+			return nil, err
+		}
+		hyps[i] = hs
+	}
+
+	out := make([]MixtureAssociation, len(tracks))
+	for _, cluster := range clusters(hyps) {
+		marg, err := j.marginals(hyps, cluster)
+		if err != nil {
+			return nil, err
+		}
+		for k, ti := range cluster {
+			ws := make([]Weighted, len(hyps[ti]))
+			for o := range ws {
+				ws[o] = Weighted{Hypothesis: hyps[ti][o].Hypothesis, Weight: marg[k][o]}
+			}
+			out[ti] = MixtureAssociation{Track: tracks[ti], Hypotheses: ws}
+		}
+	}
+	return out, nil
+}
+
+// clusters groups track indices that are connected through shared detections,
+// each cluster in ascending order of track index.
+func clusters(hyps [][]Weighted) [][]int {
+	parent := make([]int, len(hyps))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := map[*state.Detection]int{}
+	for i, hs := range hyps {
+		for _, h := range hs[1:] {
+			if o, ok := owner[h.Hypothesis.Detection]; ok {
+				if a, b := find(o), find(i); a != b {
+					if a < b {
+						parent[b] = a
+					} else {
+						parent[a] = b
+					}
+				}
+			} else {
+				owner[h.Hypothesis.Detection] = i
+			}
+		}
+	}
+	byRoot := map[int][]int{}
+	var roots []int
+	for i := range hyps {
+		r := find(i)
+		if _, ok := byRoot[r]; !ok {
+			roots = append(roots, r)
+		}
+		byRoot[r] = append(byRoot[r], i)
+	}
+	out := make([][]int, len(roots))
+	for k, r := range roots {
+		out[k] = byRoot[r]
+	}
+	return out
+}
+
+// marginals enumerates the joint events of one cluster (every track picks one
+// of its hypotheses, no detection is picked twice) and returns, per track of
+// the cluster and per hypothesis of that track, the normalised probability of
+// the events in which it is picked.
+func (j *JPDA) marginals(hyps [][]Weighted, cluster []int) ([][]float64, error) {
+	n := len(cluster)
+	marg := make([][]float64, n)
+	// Scale each track's weights by its largest, so a product of many small
+	// probabilities does not underflow; the scale is the same constant in every
+	// joint event, so the normalised marginals are unaffected.
+	scaled := make([][]float64, n)
+	for k, ti := range cluster {
+		marg[k] = make([]float64, len(hyps[ti]))
+		mx := 0.0
+		for _, h := range hyps[ti] {
+			mx = math.Max(mx, h.Weight)
+		}
+		if !(mx > 0) {
+			return nil, errors.New("association: a track has no positive hypothesis weight")
+		}
+		scaled[k] = make([]float64, len(hyps[ti]))
+		for o, h := range hyps[ti] {
+			scaled[k][o] = h.Weight / mx
+		}
+	}
+
+	choice := make([]int, n)
+	taken := map[*state.Detection]bool{}
+	var total float64
+	events := 0
+	var walk func(k int, w float64) error
+	walk = func(k int, w float64) error {
+		if k == n {
+			events++
+			if events > j.maxJoint {
+				return fmt.Errorf("%w: a cluster of %d tracks has more than %d; use a smaller gate, a lower PGate, or raise the limit",
+					ErrTooManyHypotheses, n, j.maxJoint)
+			}
+			total += w
+			for kk, o := range choice {
+				marg[kk][o] += w
+			}
+			return nil
+		}
+		ti := cluster[k]
+		for o, h := range hyps[ti] {
+			det := h.Hypothesis.Detection
+			if det != nil && taken[det] {
+				continue
+			}
+			if det != nil {
+				taken[det] = true
+			}
+			choice[k] = o
+			err := walk(k+1, w*scaled[k][o])
+			if det != nil {
+				delete(taken, det)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(0, 1); err != nil {
+		return nil, err
+	}
+	if !(total > 0) || math.IsInf(total, 0) {
+		return nil, errors.New("association: joint hypothesis probabilities are not finite")
+	}
+	for k := range marg {
+		for o := range marg[k] {
+			marg[k][o] /= total
+		}
+	}
+	return marg, nil
+}

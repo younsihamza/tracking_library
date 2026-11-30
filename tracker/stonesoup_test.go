@@ -35,6 +35,42 @@ func TestTrackersMatchStoneSoup(t *testing.T) {
 	if err := fixtures.LoadPhase3("trackers", &file); err != nil {
 		t.Fatal(err)
 	}
+	checkTrackerFile(t, file)
+}
+
+// TestGNNTrackersMatchStoneSoup is the same replay with global nearest
+// neighbour as the association algorithm of both the tracker and the
+// confirm-before-release initiator.
+func TestGNNTrackersMatchStoneSoup(t *testing.T) {
+	var file fixtures.TrackerFile
+	if err := fixtures.LoadPhase4("trackers_gnn", &file); err != nil {
+		t.Fatal(err)
+	}
+	checkTrackerFile(t, file)
+}
+
+// TestPDATrackersMatchStoneSoup and TestJPDATrackersMatchStoneSoup replay the
+// recorded streams through Stone Soup's mixture trackers: every track's new
+// estimate is the probability-weighted merge of its updates with each gated
+// detection, and the multi-target tracker's JPDA couples the tracks.
+func TestPDATrackersMatchStoneSoup(t *testing.T) {
+	var file fixtures.TrackerFile
+	if err := fixtures.LoadPhase4("trackers_pda", &file); err != nil {
+		t.Fatal(err)
+	}
+	checkTrackerFile(t, file)
+}
+
+func TestJPDATrackersMatchStoneSoup(t *testing.T) {
+	var file fixtures.TrackerFile
+	if err := fixtures.LoadPhase4("trackers_jpda", &file); err != nil {
+		t.Fatal(err)
+	}
+	checkTrackerFile(t, file)
+}
+
+func checkTrackerFile(t *testing.T, file fixtures.TrackerFile) {
+	t.Helper()
 	const tol = 1e-8
 	var scans, trackScans, maxTracks int
 	kinds := map[string]int{}
@@ -56,6 +92,13 @@ func TestTrackersMatchStoneSoup(t *testing.T) {
 			h, err := association.NewDistanceHypothesiser(pred, upd, association.Mahalanobis{}, sc.Gate, false)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if sc.Associator == "gnn" {
+				g, err := association.NewGNN(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return g
 			}
 			a, _ := association.NewNearestNeighbour(h)
 			return a
@@ -88,6 +131,25 @@ func TestTrackersMatchStoneSoup(t *testing.T) {
 		}
 
 		cfg := tracker.Config{Associator: newAssoc(), Updater: upd, Initiator: initiator, Deleter: del}
+		if mx := sc.Mixture; mx != nil {
+			pc := association.PDAConfig{PDetect: mx.PD, PGate: mx.PG}
+			if mx.Clutter != nil {
+				pc.ClutterDensity = *mx.Clutter
+			}
+			ph, err := association.NewPDAHypothesiser(pred, upd, pc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Associator = nil
+			if mx.Kind == "jpda" {
+				cfg.Mixture, err = association.NewJPDA(ph, 0)
+			} else {
+				cfg.Mixture, err = association.NewPDA(ph)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		var tr stepper
 		if sc.Kind == "single" {
 			tr, err = tracker.NewSingleTarget(cfg)
