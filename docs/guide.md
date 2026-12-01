@@ -37,6 +37,7 @@ You give the library a motion model (how targets move), a measurement model (wha
 | Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | |
 | Single- and multi-target tracker loops | |
 | Seeded simulators; OSPA and GOSPA tracking metrics | |
+| Opt-in parallel per-track work (`WithWorkers`, `Config.Workers`), identical results for any worker count | |
 
 The library is at `v0.x`: the API may still change.
 
@@ -417,7 +418,7 @@ func (t *Tracker) Process(det state.Detection) error {
 
 **Zero timestamps.** A `GaussianState` with an unset `time.Time` is not rejected, and predicting from it to a real time computes an interval of about 292 years. Always set times; `NewGaussianState` takes one.
 
-**Cost.** Measured on a laptop-class CPU, one 4-state step takes about 1.5 µs to predict and 3.3 µs to update for the Kalman and extended filters, and about 7 µs each for the unscented filter. The UKF allocates more (about 130–180 allocations per call). Nothing has been optimised yet.
+**Cost.** Measured on a laptop-class CPU (median of five runs, one 4-state step): the Kalman and extended filters take about 1.0 µs to predict (17 allocations) and 3.4 µs to update (51); the unscented filter takes about 3.7 µs to predict (67 allocations) and 6.4 µs to update (107). Predicting is about 1.6 times faster, and the unscented prediction about 2 times faster, than before Phase 7 (the allocations are less than half); updating is barely changed. What a whole scan costs is dominated by something else, comparing every track with every detection; section 9.1 has those numbers.
 
 ## 8. Association, gating and track initiation
 
@@ -701,6 +702,71 @@ With `Config.Mixture` set (section 8.4) instead of `Associator`, the tracker app
 
 It has limits you should know about. With heavy clutter (about 5 detections per scan over the same area) and confirmation after 3 detections, roughly one false track stayed alive per scan in simulation: raise the number of confirming detections or tighten the gate. And closely spaced targets can swap identities: global nearest neighbour (section 8.3) and JPDA (section 8.4) reduce this compared with greedy nearest neighbour but cannot remove it when the targets are closer together than the sensor noise can resolve.
 
+### 9.1 Speed and parallelism
+
+**What a scan costs.** For each track, the gate predicts the track and scores every detection of the scan against it, so a scan costs about tracks × detections comparisons. In the benchmark scene below (one 5 m position sensor, targets about 300 m apart, one clutter detection per target per scan, so a scan with 500 tracks has about 950 detections) that was almost all of the time. Phase 7 made it cheaper without changing a single result:
+
+- The prediction, the predicted measurement and the Cholesky factor of its innovation covariance are computed once per track (and per measurement model and time), not once per detection.
+- With a Mahalanobis measure and a gate, a detection that is already too far along a single coordinate is rejected without the full test. For any coordinate, `ν²/S_jj ≤ νᵀS⁻¹ν`, so such a detection cannot pass the full gate either. Angular components (found by asking the model's `Residual`, not by trusting an interface) are skipped, and the test is widened by 0.1% so rounding cannot make it stricter than the exact one.
+- Fewer allocations in the motion models, the UKF, the assignment solver and GNN (which also leaves out the detections no track can take), and a heap instead of a rescan in nearest neighbour.
+
+Every one of these is held to the plain algorithm it replaced by a test that compares them to the last bit on randomised scenes (`TestDistanceHypothesiserEqualsThePlainAlgorithm`, `TestGNNAndNearestNeighbourEqualTheirPlainVersions`, `TestUKFEqualsThePlainConstruction` and others), and every Stone Soup comparison passes unchanged.
+
+**Measured.** Milliseconds per `Step`, one goroutine, Go 1.26 on a 12-thread laptop CPU (Intel i7-1365U, 2 performance and 8 efficiency cores) that was also running other things. "Before" is the code at the end of Phase 6. For 10 and 100 tracks, before and after are the median of five alternating runs; for 500 and 1,000 tracks, before is the median of two (one at 1,000) runs made earlier the same day on the same machine, and after is the median of five. Run-to-run spread was 15% to 80% (it is a laptop), so read the ratios to within a factor of about 1.5.
+
+| Filter, association | Tracks | Before | After | Faster |
+|---|---|---|---|---|
+| Kalman, GNN | 10 | 1.3 | 0.41 | 3× |
+| Kalman, GNN | 100 | 89 | 4.9 | 18× |
+| Kalman, GNN | 500 | 1,970 | 28 | 70× |
+| Kalman, GNN | 1,000 | 5,760 | 91 | 63× |
+| UKF, GNN | 10 | 1.9 | 0.96 | 2× |
+| UKF, GNN | 100 | 97 | 11.8 | 8× |
+| UKF, GNN | 500 | 1,995 | 48 | 42× |
+| UKF, GNN | 1,000 | 6,410 | 139 | 46× |
+
+Nearest neighbour and JPDA are within about 30% of GNN's time in this scene, before and after (the full table is what `go test ./tracker -bench TrackerStep -run '^$'` prints). The target set for this phase was, on one goroutine: 100 tracks in 5 ms, 500 in 50 ms and 1,000 in 150 ms. With the Kalman filter all three are met (4.7 to 5.4 ms at 100 tracks, so only just); with the UKF 500 and 1,000 tracks are met and 100 tracks (about 11 ms) is not, which parallelism brings to about 6 ms.
+
+The scene is easy in one respect: targets are far apart, so few detections fall in any gate. A dense scene (many tracks sharing detections) costs more in the assignment and, for JPDA, in the joint probabilities, which this phase did not touch.
+
+**Parallelism.** The per-track part of a scan (predicting each track and scoring the detections against it) is independent between tracks, and so is folding the chosen detection into each track. These can run on several goroutines. It is off by default and you turn it on:
+
+```go
+gnn, _ := association.NewGNN(hyp, association.WithWorkers(8)) // also NewNearestNeighbour, NewPDA, NewJPDA
+trk, _ := tracker.NewMultiTarget(tracker.Config{
+    Associator: gnn, Updater: updater, Initiator: init, Deleter: del,
+    Workers: 8, // the filter updates of a scan
+})
+```
+
+- **Nothing else changes.** The assignment, the joint probabilities, track identifiers, `OnDelete` and `OnError` all still run on the calling goroutine, and the tracks come out bit-for-bit the same for every number of workers (`TestWorkersDoNotChangeTheResult` compares the full output of 30 scans for 1, 2, 3, 8 and 64 workers, with refused updates and deletions in the mix). If several tracks fail, the error returned is the first track's, as with one goroutine.
+- **Callback timing.** With one worker `OnError` is called as an update fails. With several, all of a scan's updates are computed first and `OnError` is then called for each failure, in track order.
+- **Requirements.** The hypothesiser, predictor, updater and measure are called from several goroutines. The ones in this library are safe for that; one of your own that keeps state between calls is not.
+- **It does not always pay.** Median milliseconds per `Step` with 1, 2, 4, 8 and 12 workers, Kalman filter and GNN:
+
+| Tracks | 1 | 2 | 4 | 8 | 12 |
+|---|---|---|---|---|---|
+| 10 | 0.40 | 0.60 | 0.71 | 0.84 | 0.73 |
+| 100 | 4.0 | 3.0 | 2.8 | 2.9 | 2.9 |
+| 500 | 31 | 21 | 18 | 17 | 16 |
+| 1,000 | 99 | 64 | 54 | 47 | 44 |
+
+With the UKF the same sizes give 8.0 → 5.6 ms (100 tracks), 49 → 24 ms (500) and 135 → 56 ms (1,000). A scan of ten tracks is slower with workers, the gain is about 1.4 times at 100 tracks, and at 500 to 1,000 tracks it is about 2 to 2.4 times with all twelve threads, not 12 times: the parts that stay serial do not shrink (Amdahl's law), and this CPU has only two fast cores. Leave it off below about 50 tracks, and measure on your own hardware.
+
+**Which types are safe to share between goroutines**
+
+| Safe to share | One owner at a time |
+|---|---|
+| Predictors and updaters (Kalman, extended, unscented), motion and sensor models, `DistanceHypothesiser`, `PDAHypothesiser`, the measures, and the `GNN`, `NearestNeighbour`, `PDA` and `JPDA` associators | `MultiTarget`, `SingleTarget`, `MultiMeasurementInitiator`, `mht.Associator`, a `Track`, the particle filter's predictor and updater (they own a random generator) |
+
+**Measuring on your own data.** Benchmarks print time, bytes and allocations per operation:
+
+```bash
+go test ./tracker -run '^$' -bench 'TrackerStep/kf/gnn' -benchtime 10x -benchmem
+go test ./tracker -run '^$' -bench 'TrackerStep/kf/gnn/500tracks' -benchtime 30x -cpuprofile cpu.prof
+go tool pprof -top -cum tracker.test cpu.prof
+```
+
 ## 10. Simulating data and scoring a tracker
 
 ### 10.1 Simulating
@@ -817,6 +883,7 @@ When `Update` returns an error, nothing was modified. Inside the tracker a refus
 - **Smoothing a track filtered with a different model.** Use the same transition model for the smoother and the filter (section 6.4).
 - **MHT's live estimates are not its answer.** `Track.States` holds MHT's best guess at each scan, which it may later revise; the settled associations come through `OnCommit`, `Window − 1` scans late. Call `Flush` at the end of a stream.
 - **MHT cost** grows exponentially with the window and with the size of a cluster of competing tracks (section 8.5): cap histories with `MaxLeavesPerTrack`.
+- **`Workers` with a hypothesiser or updater of your own** that keeps state between calls: with more than one worker it is called from several goroutines (section 9.1). With `Workers` above one, `OnError` calls for a scan also come after all of that scan's updates, not as each one fails.
 - **Identity swaps** between closely spaced targets. Global nearest neighbour reduces them; OSPA and GOSPA cannot detect them.
 
 ## 13. How it compares with Stone Soup
@@ -929,6 +996,8 @@ Also checked without FilterPy: an IMM of one mode, or of identical modes, is the
 22. **IMM missed detections.** FilterPy does not propagate mode probabilities through the chain when `predict` is called without `update`; Go does.
 23. **Particle resampling policy.** Stone Soup's `ESSResampler` defaults its threshold to N/2; Go makes you choose `ESSFraction` and the resampler. Go's `SystematicResampler` sorts the particles by weight first, as Stone Soup's does, which is what makes the indices identical for a given offset.
 24. **Particle filter extras not implemented.** Stone Soup's regularisers, constraint functions, proposal distributions, Rao-Blackwellised and multi-model particle filters, and flow filters.
+25. **Speed.** Go's gate shares one factorisation of the innovation covariance between a track's detections and rejects clearly distant ones with a one-coordinate test; Stone Soup scores every pair in full. The results are identical to the plain algorithm to the last bit (see section 9.1), so they agree with Stone Soup as before. Speed is not compared with Stone Soup, which is Python.
+26. **Parallelism.** Go can run the per-track work of a scan on several goroutines (`WithWorkers`, `Config.Workers`) with identical results; Stone Soup is single-threaded.
 
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
@@ -939,6 +1008,7 @@ go test ./...                 # all tests; none need Python
 go test -race ./...
 golangci-lint run ./...
 go test ./filter -bench . -benchmem -run '^$'
+go test ./tracker -bench TrackerStep -benchmem -run '^$' -benchtime 10x   # a whole scan, 10 to 1,000 tracks
 ```
 
 **Layout**
@@ -954,7 +1024,8 @@ tracker/      multi- and single-target tracking loops
 metrics/      OSPA and GOSPA
 simulate/     ground-truth and detection simulators
 examples/     runnable programs used throughout this guide
-internal/     shared helpers (angles, matrices, the Hungarian and Murty solvers, fixture loading, test helpers)
+internal/     shared helpers (angles, matrices, the Hungarian and Murty solvers, fixture loading, test helpers,
+              par: running per-track work on several goroutines, ptrindex: the index of a detection from its pointer)
 scripts/      Stone Soup fixture and sweep generators
 testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
               association, lifecycle and tracker scenarios), phase4/ (assignment, GNN,

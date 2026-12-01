@@ -4,12 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/younsihamza/tracking_library/filter"
-	"github.com/younsihamza/tracking_library/models"
 	"github.com/younsihamza/tracking_library/state"
 )
 
@@ -48,68 +46,63 @@ func NewDistanceHypothesiser(p filter.Predictor, u filter.Updater, m Measure, mi
 	return &DistanceHypothesiser{predictor: p, updater: u, measure: m, missed: missedDistance, includeAll: includeAll}, nil
 }
 
-// predictionKey identifies a measurement prediction that can be shared between
-// detections: same prediction time, same measurement model.
-type predictionKey struct {
-	t     time.Time
-	model models.MeasurementModel
-}
-
 // Hypothesise implements Hypothesiser. The returned hypotheses reference the
 // elements of dets, which must stay in place while they are in use.
+//
+// The prediction, the measurement prediction and the Cholesky factor of its
+// innovation covariance are computed once per (time, measurement model), not
+// once per detection. With a Mahalanobis measure and a gate, a detection that
+// is already too far along a single coordinate is rejected without the full
+// test; the full test would have rejected it too.
 func (h *DistanceHypothesiser) Hypothesise(track *state.Track, dets []state.Detection, t time.Time) ([]state.Hypothesis, error) {
 	if track == nil || track.Len() == 0 {
 		return nil, errors.New("association: empty track")
 	}
-	last := track.Last()
+	cache := newScanCache(h.predictor, h.updater, track.Last())
 
-	// Predict once per distinct time, and predict the measurement once per
-	// (time, model); a scan usually has one time and one or two sensors.
-	preds := map[time.Time]state.GaussianState{}
-	predict := func(at time.Time) state.GaussianState {
-		if p, ok := preds[at]; ok {
-			return p
-		}
-		p := h.predictor.Predict(last, at)
-		preds[at] = p
-		return p
-	}
-	measPreds := map[predictionKey]state.MeasurementPrediction{}
-
-	missedPred := predict(t)
+	missedPred := cache.predict(t)
 	out := []state.Hypothesis{{Prediction: missedPred, Distance: h.missed}}
+
+	d2m, factored := h.measure.(d2Measure)
+	var bound float64
+	if factored {
+		bound = d2m.gateD2(h.missed)
+	}
 
 	for i := range dets {
 		det := &dets[i]
-		model := det.Model
-		if model == nil {
-			model = h.updater.DefaultModel()
-		}
-		pred := predict(det.Time)
+		e := cache.entry(det)
 
-		var mp state.MeasurementPrediction
-		key := predictionKey{det.Time, model}
-		cacheable := reflect.TypeOf(model).Comparable()
-		cached := false
-		if cacheable {
-			mp, cached = measPreds[key]
-		}
-		if !cached {
-			mp = h.updater.PredictMeasurement(pred, model)
-			if cacheable {
-				measPreds[key] = mp
+		var d float64
+		if factored {
+			if !h.includeAll && e.reject(det.Z, bound) {
+				continue
+			}
+			d2, err := e.squaredMahalanobis(*det, "association: ")
+			if err != nil {
+				return nil, fmt.Errorf("association: detection %d: %w", i, err)
+			}
+			d = d2m.fromD2(d2)
+		} else {
+			var err error
+			d, err = h.measure.Distance(e.mp, *det, e.model)
+			if err != nil {
+				return nil, fmt.Errorf("association: detection %d: %w", i, err)
 			}
 		}
-
-		d, err := h.measure.Distance(mp, *det, model)
-		if err != nil {
-			return nil, fmt.Errorf("association: detection %d: %w", i, err)
-		}
 		if h.includeAll || d < h.missed {
-			mpCopy := mp
-			out = append(out, state.Hypothesis{Prediction: pred, Detection: det, MeasPred: &mpCopy, Distance: d})
+			mpCopy := e.mp
+			out = append(out, state.Hypothesis{Prediction: e.pred, Detection: det, MeasPred: &mpCopy, Distance: d})
 		}
 	}
-	sort.SliceStable(out, func(a, b int) bool { return out[a].Distance < out[b].Distance })
+	slices.SortStableFunc(out, func(a, b state.Hypothesis) int {
+		switch {
+		case a.Distance < b.Distance:
+			return -1
+		case b.Distance < a.Distance:
+			return 1
+		}
+		return 0
+	})
 	return out, nil
 }

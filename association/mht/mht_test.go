@@ -387,6 +387,7 @@ func BenchmarkMHT(b *testing.B) {
 					name += fmt.Sprintf("_cap%d", maxLeaves)
 				}
 				b.Run(name, func(b *testing.B) {
+					b.ReportAllocs()
 					var leaves int
 					for it := 0; it < b.N; it++ {
 						a, _ := mht.New(mht.Config{Hypothesiser: w.hyp, Updater: w.upd, Window: window, MaxLeavesPerTrack: maxLeaves})

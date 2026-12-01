@@ -32,6 +32,7 @@ import (
 
 	"github.com/younsihamza/tracking_library/association"
 	"github.com/younsihamza/tracking_library/filter"
+	"github.com/younsihamza/tracking_library/internal/ptrindex"
 	"github.com/younsihamza/tracking_library/state"
 )
 
@@ -400,11 +401,10 @@ func describe(tr *tree) []Leaf {
 	return out
 }
 
+// detIndex returns the index of the element of dets that p points at.
 func detIndex(dets []state.Detection, p *state.Detection) int {
-	for i := range dets {
-		if p == &dets[i] {
-			return i
-		}
+	if i := ptrindex.Detection(dets, p); i >= 0 {
+		return i
 	}
 	panic("mht: hypothesis does not point into the detection slice")
 }

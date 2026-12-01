@@ -180,6 +180,7 @@ func TestKBestEdgeCases(t *testing.T) {
 }
 
 func BenchmarkKBest(b *testing.B) {
+	b.ReportAllocs()
 	rng := rand.New(rand.NewPCG(1, 1))
 	for _, n := range []int{5, 10, 20} {
 		cost := make([][]float64, n)
@@ -192,6 +193,36 @@ func BenchmarkKBest(b *testing.B) {
 		b.Run(fmt.Sprintf("%dx%d_k10", n, 2*n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				if _, err := KBest(cost, 10); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkSolve is the Hungarian solver on the shape GNN gives it: n tracks
+// against m detections plus n "missed" columns, with most pairs forbidden.
+func BenchmarkSolve(b *testing.B) {
+	rng := rand.New(rand.NewPCG(2, 2))
+	inf := math.Inf(1)
+	for _, n := range []int{10, 100, 300} {
+		m := 2 * n
+		cost := make([][]float64, n)
+		for i := range cost {
+			cost[i] = make([]float64, m+n)
+			for j := range cost[i] {
+				cost[i][j] = inf
+			}
+			cost[i][m+i] = 10 // the track's own "missed" column
+			for k := 0; k < 3; k++ {
+				cost[i][rng.IntN(m)] = rng.Float64() * 9
+			}
+		}
+		b.Run(fmt.Sprintf("%dx%d", n, m+n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := Solve(cost); err != nil {
 					b.Fatal(err)
 				}
 			}

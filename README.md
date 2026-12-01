@@ -2,7 +2,7 @@
 
 A Go library for state estimation and target tracking: **Kalman, extended Kalman and unscented Kalman filters**, data association, track management and tracker loops, with swappable motion models, sensor models and filters. It follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup) and is checked numerically against it, so your Go backends can track targets natively.
 
-> **Status: `v0.x`, Phases 0–6 complete.** Single- and multi-target tracking works end to end (filters, gating, nearest-neighbour and optimal GNN, probabilistic PDA/JPDA and multi-hypothesis (MHT) association, track initiation and deletion, tracker loops, simulators, OSPA/GOSPA metrics), plus an RTS smoother, an IMM and a particle filter, and is verified against Stone Soup (or FilterPy, for the IMM). The IMM and the particle filter are standalone filters, not yet tracker components. The API may change.
+> **Status: `v0.x`, Phases 0–7 complete.** Single- and multi-target tracking works end to end (filters, gating, nearest-neighbour and optimal GNN, probabilistic PDA/JPDA and multi-hypothesis (MHT) association, track initiation and deletion, tracker loops, simulators, OSPA/GOSPA metrics), plus an RTS smoother, an IMM and a particle filter, and is verified against Stone Soup (or FilterPy, for the IMM). The IMM and the particle filter are standalone filters, not yet tracker components. A scan of 500 tracks takes tens of milliseconds on one goroutine, and per-track work can optionally run in parallel ([guide, section 9.1](docs/guide.md#91-speed-and-parallelism)). The API may change.
 
 | Implemented | Not yet |
 |---|---|
@@ -74,6 +74,7 @@ est, err := updater.Update(prediction, detection)
 go test ./...            # no Python needed
 go test -race ./...
 golangci-lint run ./...
+go test ./tracker -run '^$' -bench TrackerStep -benchmem   # speed of a whole scan
 ```
 
 Tests compare against JSON recorded from Stone Soup 1.9.1 (`testdata/`), including randomised association, assignment, metrics, lifecycle, full-tracker and crossing-target scenarios; the guide's last section explains how to regenerate it.

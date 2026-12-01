@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/younsihamza/tracking_library/internal/assign"
+	"github.com/younsihamza/tracking_library/internal/ptrindex"
 	"github.com/younsihamza/tracking_library/state"
 )
 
@@ -27,27 +28,31 @@ import (
 // Stone Soup does. Use a finite gate.
 type GNN struct {
 	hypothesiser Hypothesiser
+	workers      int
 }
 
 var _ DataAssociator = (*GNN)(nil)
 
-// NewGNN returns an associator that gets its hypotheses from h.
-func NewGNN(h Hypothesiser) (*GNN, error) {
+// NewGNN returns an associator that gets its hypotheses from h. See
+// WithWorkers for running the per-track work in parallel.
+func NewGNN(h Hypothesiser, opts ...Option) (*GNN, error) {
 	if h == nil {
 		return nil, errors.New("association: nil hypothesiser")
 	}
-	return &GNN{hypothesiser: h}, nil
+	o, err := applyOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &GNN{hypothesiser: h, workers: o.workers}, nil
 }
 
 // Associate implements DataAssociator.
 func (g *GNN) Associate(tracks []*state.Track, dets []state.Detection, t time.Time) ([]Association, error) {
-	hyps := make([][]state.Hypothesis, len(tracks))
-	for i, tr := range tracks {
-		h, err := g.hypothesiser.Hypothesise(tr, dets, t)
-		if err != nil {
-			return nil, err
-		}
-		hyps[i] = h
+	hyps, err := perTrack(tracks, g.workers, func(tr *state.Track) ([]state.Hypothesis, error) {
+		return g.hypothesiser.Hypothesise(tr, dets, t)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	out := make([]Association, len(tracks))
@@ -77,25 +82,58 @@ func (g *GNN) Associate(tracks []*state.Track, dets []state.Detection, t time.Ti
 		return out, nil
 	}
 
-	// Rows: tracks with candidates. Columns: the detections, then one
-	// missed-detection column per row. Absent pairs are forbidden (+Inf).
-	m, n := len(dets), len(detected)
-	cost := make([][]float64, n)
-	at := make([][]*state.Hypothesis, n)
-	for r, ti := range detected {
-		cost[r] = make([]float64, m+n)
-		at[r] = make([]*state.Hypothesis, m+n)
-		for c := range cost[r] {
-			cost[r][c] = math.Inf(1)
+	// Rows: tracks with candidates. Columns: the detections that are a
+	// candidate for some track, in their original order, then one
+	// missed-detection column per row. Absent pairs are forbidden (+Inf). A
+	// detection no track can take would be a column of +Inf, which no
+	// assignment uses, so it is left out; with the dense matrix of every
+	// detection the problem was as wide as the scan's clutter.
+	n := len(detected)
+	colOf := make([]int, len(dets))
+	for i := range colOf {
+		colOf[i] = -1
+	}
+	for _, ti := range detected {
+		for k := range hyps[ti] {
+			h := &hyps[ti][k]
+			if h.Missed() {
+				continue
+			}
+			d := ptrindex.Detection(dets, h.Detection)
+			if d < 0 {
+				panic("association: hypothesis does not point into the detection slice")
+			}
+			colOf[d] = 0
 		}
+	}
+	m := 0
+	for i := range colOf {
+		if colOf[i] == 0 {
+			colOf[i] = m
+			m++
+		}
+	}
+	width := m + n
+	buf := make([]float64, n*width)
+	for i := range buf {
+		buf[i] = math.Inf(1)
+	}
+	cost := make([][]float64, n)
+	type cell struct {
+		col int
+		h   *state.Hypothesis
+	}
+	at := make([][]cell, n) // the few hypotheses of each row, by column
+	for r, ti := range detected {
+		cost[r] = buf[r*width : (r+1)*width : (r+1)*width]
 		for k := range hyps[ti] {
 			h := &hyps[ti][k]
 			col := m + r
 			if !h.Missed() {
-				col = detectionIndex(dets, h.Detection)
+				col = colOf[ptrindex.Detection(dets, h.Detection)]
 			}
 			cost[r][col] = h.Distance
-			at[r][col] = h
+			at[r] = append(at[r], cell{col, h})
 		}
 	}
 
@@ -107,21 +145,18 @@ func (g *GNN) Associate(tracks []*state.Track, dets []state.Detection, t time.Ti
 		return nil, fmt.Errorf("association: GNN assignment: %w", err)
 	}
 	for r, ti := range detected {
-		h := at[r][cols[r]]
+		var h *state.Hypothesis
+		// A column can be hit by several hypotheses (the hypothesiser may return
+		// a detection twice); the last one is the one the dense matrix kept.
+		for _, c := range at[r] {
+			if c.col == cols[r] {
+				h = c.h
+			}
+		}
 		if h == nil {
 			return nil, errors.New("association: GNN assigned a pair that has no hypothesis")
 		}
 		out[ti] = Association{Track: tracks[ti], Hypothesis: *h}
 	}
 	return out, nil
-}
-
-// detectionIndex returns the index of the element of dets that p points at.
-func detectionIndex(dets []state.Detection, p *state.Detection) int {
-	for i := range dets {
-		if p == &dets[i] {
-			return i
-		}
-	}
-	panic("association: hypothesis does not point into the detection slice")
 }
