@@ -753,6 +753,16 @@ trk, _ := tracker.NewMultiTarget(tracker.Config{
 
 With the UKF the same sizes give 8.0 → 5.6 ms (100 tracks), 49 → 24 ms (500) and 135 → 56 ms (1,000). A scan of ten tracks is slower with workers, the gain is about 1.4 times at 100 tracks, and at 500 to 1,000 tracks it is about 2 to 2.4 times with all twelve threads, not 12 times: the parts that stay serial do not shrink (Amdahl's law), and this CPU has only two fast cores. Leave it off below about 50 tracks, and measure on your own hardware.
 
+**10,000 targets, a radar and AIS.** `TestSeaTenThousandVessels` tracks 10,000 vessels (a kilometre apart on average, 1–12 m/s) reported by two sources that reach one tracker as separate, out-of-step scans: a radar every 4 s (bearing and range, 0.05° and 15 m, 90% detected, 1,000 false plots a scan) and AIS every 6 s (10 m, 90% received, 20 erroneous reports a scan), so a scan holds about 9,600 detections. It runs GNN, JPDA and MHT (window 3) for 60 s with 8 workers, and scores from 24 s on with a 100 m nearest-first matching (not GOSPA, whose optimal assignment would take about 10¹² operations at this size). One seed, one 12-thread laptop; the scores repeat exactly, the times varied by about 30% between runs:
+
+| Method | `Step` mean | Vessels tracked | Duplicate / false tracks per scan | Position error | Identity switches |
+|---|---|---|---|---|---|
+| GNN | 1.2–1.6 s | 100.0% | 15 / 11 | 12.0 m | 139 |
+| JPDA | 0.6–0.7 s | 99.9% | 10 / 8 | 12.0 m | 122 |
+| MHT | 2.7–2.8 s | 100.0% | 10 / 10 | 12.0 m | 121 |
+
+The differences between the methods are within what another seed could change; the scene is sparse, so JPDA's clusters have at most 4 tracks and MHT's at most 5, and nothing here says how they compare when 10,000 vessels are packed tightly. The whole run peaks at about 4 GB, mostly because GNN builds one dense matrix of about 9,000 × 18,000 entries (1.3 GB) per scan, which is also why it is slower than JPDA here. A 1,000-vessel version of the same scene runs in seconds, gives the same scores with 1 and with 8 workers, and shows that fusing the sources is better than either alone (position error 10.8 m against 12.2 m for AIS only and 17.9 m for the radar only). **MHT cannot be told that the two sources differ**: its hypothesiser has one detection probability and one clutter density for the whole stream, so the test gives it the combined rate of false reports; JPDA, with one hypothesiser per source, uses each source's own.
+
 **Which types are safe to share between goroutines**
 
 | Safe to share | One owner at a time |
@@ -979,6 +989,12 @@ Also checked without FilterPy: an IMM of one mode, or of identical modes, is the
 | Prediction (sampled) against the exact Kalman prediction | 200,000 particles: mean and every covariance entry within 5 standard errors, for constant velocity and for a turn |
 | Against the exact posterior of a nonlinear problem, integrated on a grid, and of a linear-Gaussian one (the Kalman filter) | Section 6.6 |
 
+**Mixture reduction** (`filter.ReduceMixture`, the reduction PDA and JPDA use to merge their updates into one Gaussian) is compared with Stone Soup's `gm_reduce_single`, in `testdata/parity/`.
+
+| Comparison | Result |
+|---|---|
+| 210 random mixtures of 1–8 components in 1–6 dimensions: general, a single component, near-identical components, one dominant weight, weights from 1e-14 to 1e-2, means 500 apart, covariance scales from 1e-3 to 1e3, weights not summing to 1 | mean and covariance agree to a relative 1.9e-14 at worst |
+
 **More deliberate differences**:
 
 10. **OSPA with p > 1.** Stone Soup chooses the assignment that minimises the sum of distances and then reports the p-th power mean, which is not the minimum of that quantity. Go minimises the sum of p-th powers, which is the definition, and is checked against an independent brute force. For p = 1 they are identical. On 4 of the 500 random cases with p > 1, Stone Soup's value was higher than the true OSPA, by up to 0.2%.
@@ -998,6 +1014,7 @@ Also checked without FilterPy: an IMM of one mode, or of identical modes, is the
 24. **Particle filter extras not implemented.** Stone Soup's regularisers, constraint functions, proposal distributions, Rao-Blackwellised and multi-model particle filters, and flow filters.
 25. **Speed.** Go's gate shares one factorisation of the innovation covariance between a track's detections and rejects clearly distant ones with a one-coordinate test; Stone Soup scores every pair in full. The results are identical to the plain algorithm to the last bit (see section 9.1), so they agree with Stone Soup as before. Speed is not compared with Stone Soup, which is Python.
 26. **Parallelism.** Go can run the per-track work of a scan on several goroutines (`WithWorkers`, `Config.Workers`) with identical results; Stone Soup is single-threaded.
+27. **Mixture weights.** `ReduceMixture` returns a descriptive error for a negative or non-finite weight, an empty mixture or weights summing to zero. `gm_reduce_single` does not check; with such weights it fails with whatever exception its arithmetic raises (a `ZeroDivisionError`, a `ValueError`, an `UnboundLocalError`, in the cases tried). The recorded mixtures contain only valid ones.
 
 To reproduce Stone Soup results, copy its model parameters, use the same state order, give the UKF the same `Alpha`, `Beta`, `Kappa`, and remember that Stone Soup's default `kappa=None` means `3−n`.
 
@@ -1026,11 +1043,13 @@ simulate/     ground-truth and detection simulators
 examples/     runnable programs used throughout this guide
 internal/     shared helpers (angles, matrices, the Hungarian and Murty solvers, fixture loading, test helpers,
               par: running per-track work on several goroutines, ptrindex: the index of a detection from its pointer)
+.claude/agents/  stone-soup-parity-tester: a Claude Code subagent that writes Stone Soup parity tests (see below)
 scripts/      Stone Soup fixture and sweep generators
 testdata/     fixtures/ (hand-picked), sweep/ (randomised filters), phase3/ (randomised
               association, lifecycle and tracker scenarios), phase4/ (assignment, GNN,
               PDA/JPDA, metrics, crossing targets), phase5/ (multi-frame assignment),
-              phase6/ (smoothing, turn model, IMM, particle filter)
+              phase6/ (smoothing, turn model, IMM, particle filter), parity/ (tests added since,
+              from scripts/gen_parity.py: mixture reduction)
 ```
 
 **Tests that compare against Stone Soup.** The Go tests never call Python: they replay JSON recorded from Stone Soup (committed under `testdata/`). Regenerate only on purpose:
@@ -1044,9 +1063,12 @@ venv/bin/python scripts/gen_phase3.py --out testdata/phase3
 (cd scripts && ../venv/bin/python gen_phase4.py --out ../testdata/phase4)
 (cd scripts && ../venv/bin/python gen_phase5.py --out ../testdata/phase5)   # needs ortools
 (cd scripts && ../venv/bin/python gen_phase6.py --out ../testdata/phase6)   # needs filterpy
+(cd scripts && ../venv/bin/python gen_parity.py --out ../testdata/parity)
 ```
 
 Output is deterministic for a given Stone Soup version, which each file records. A failure message names the scenario, step, field and index with both values, so you can see exactly where Go and Stone Soup part ways.
+
+**Writing the next parity test.** The repository has a Claude Code subagent, `stone-soup-parity-tester` (`.claude/agents/stone-soup-parity-tester.md`), for exactly this: give it a component and it finds the Stone Soup counterpart, writes the generator section and the Go replay test in the conventions above, checks the output is deterministic, plants bugs to confirm the test can fail, and reports what it could not compare. It starts from `scripts/gen_parity.py`. It needs a session started after the file was added, so that the agent is listed.
 
 **Adding a component** (a new model or filter): read Stone Soup's implementation first, write the maths down, implement it behind the existing interface with a validating constructor, add a scenario to `scripts/gen_fixtures.py` (and to the sweep if it fits), then write the replay test plus invariant tests (covariance stays symmetric positive definite, a zero-length predict is a no-op, inputs are never mutated).
 
