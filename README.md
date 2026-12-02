@@ -2,15 +2,16 @@
 
 A Go library for state estimation and target tracking: **Kalman, extended Kalman and unscented Kalman filters**, data association, track management and tracker loops, with swappable motion models, sensor models and filters. It follows the component design of Python's [Stone Soup](https://github.com/dstl/Stone-Soup) and is checked numerically against it, so your Go backends can track targets natively.
 
-> **Status: `v0.x`, Phases 0–4 complete.** Single- and multi-target tracking works end to end (filters, gating, nearest-neighbour and optimal GNN and probabilistic PDA/JPDA association, track initiation and deletion, tracker loops, simulators, OSPA/GOSPA metrics) and is verified against Stone Soup. Smoothers, IMM and a particle filter are not implemented yet. The API may change.
+> **Status: `v0.x`, Phases 0–7 complete.** Single- and multi-target tracking works end to end (filters, gating, nearest-neighbour and optimal GNN, probabilistic PDA/JPDA and multi-hypothesis (MHT) association, track initiation and deletion, tracker loops, simulators, OSPA/GOSPA metrics), plus an RTS smoother, an IMM and a particle filter, and is verified against Stone Soup (or FilterPy, for the IMM). The IMM and the particle filter are standalone filters, not yet tracker components. A scan of 500 tracks takes tens of milliseconds on one goroutine, and per-track work can optionally run in parallel ([guide, section 9.1](docs/guide.md#91-speed-and-parallelism)). The API may change.
 
 | Implemented | Not yet |
 |---|---|
-| Kalman, extended and unscented filters | Smoothers, IMM, particle filter |
+| Kalman, extended and unscented filters; RTS smoother for recorded tracks; IMM for manoeuvring targets; particle filter | IMM and particle filter inside the tracker |
 | Constant-velocity / acceleration / random-walk motion, per-axis | 3D bearing/elevation/range, sensor rotation |
 | Linear sensors, 2D bearing-range sensor (angle wrapping handled) | A logging interface |
 | Mahalanobis/Euclidean measures, gating, nearest-neighbour and global-nearest-neighbour association | Faster JPDA for dense scenes |
 | PDA and JPDA probabilistic association | |
+| Multi-hypothesis tracking (decides a few scans late) | |
 | Track initiation (incl. confirm-before-release) and deletion | |
 | Multi- and single-target trackers; seeded simulators | |
 | OSPA and GOSPA metrics | |
@@ -62,6 +63,10 @@ est, err := updater.Update(prediction, detection)
   - [`tracker`](examples/tracker/main.go): the full pipeline: two simulated targets and clutter through the multi-target tracker.
   - [`scoring`](examples/scoring/main.go): nearest-neighbour against global-nearest-neighbour association on the same scene, scored with GOSPA.
   - [`jpda`](examples/jpda/main.go): PDA against JPDA on an ambiguous detection, then a JPDA tracker against GNN on a close pair.
+  - [`mht`](examples/mht/main.go): multi-hypothesis tracking on targets in close parallel, with associations committed a few scans late.
+  - [`smoother`](examples/smoother/main.go): filtering a recorded track with missed detections, then smoothing it with the RTS smoother.
+  - [`imm`](examples/imm/main.go): an IMM following a target through a turn, with the mode probabilities, against a constant-velocity filter.
+  - [`particle`](examples/particle/main.go): a particle filter on a curved (range-only) posterior, against the exact posterior, the UKF and the EKF.
 
 ## Development
 
@@ -69,6 +74,7 @@ est, err := updater.Update(prediction, detection)
 go test ./...            # no Python needed
 go test -race ./...
 golangci-lint run ./...
+go test ./tracker -run '^$' -bench TrackerStep -benchmem   # speed of a whole scan
 ```
 
 Tests compare against JSON recorded from Stone Soup 1.9.1 (`testdata/`), including randomised association, assignment, metrics, lifecycle, full-tracker and crossing-target scenarios; the guide's last section explains how to regenerate it.

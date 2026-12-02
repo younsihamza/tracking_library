@@ -15,6 +15,8 @@ import (
 
 	"github.com/younsihamza/tracking_library/association"
 	"github.com/younsihamza/tracking_library/filter"
+	"github.com/younsihamza/tracking_library/internal/par"
+	"github.com/younsihamza/tracking_library/internal/ptrindex"
 	"github.com/younsihamza/tracking_library/lifecycle"
 	"github.com/younsihamza/tracking_library/state"
 )
@@ -59,6 +61,18 @@ type Config struct {
 	// Deleter removes tracks that have gone stale or grown too uncertain.
 	Deleter lifecycle.Deleter
 
+	// Workers is the number of goroutines that may fold a scan's detections into
+	// the tracks at once; 0 or 1 does it on the calling goroutine. Only the
+	// filter updates run side by side. The association, track identifiers and the
+	// OnDelete and OnError callbacks still run one after another on the calling
+	// goroutine, and the tracks come out the same for every value. With more
+	// than one worker the updates of a scan are all computed before any of its
+	// OnError calls are made (with one, a call is made as its update fails), and
+	// Updater must be safe for concurrent use, which the filters in this library
+	// are. To run the association's own per-track work in parallel, build the
+	// associator with association.WithWorkers.
+	Workers int
+
 	// MaxHistory bounds how many estimates each track keeps (0 = all). Set it in
 	// a long-running service, where unbounded history is a memory leak.
 	MaxHistory int
@@ -88,6 +102,8 @@ func (c *Config) validate() error {
 		return errors.New("tracker: nil deleter")
 	case c.MaxHistory < 0:
 		return fmt.Errorf("tracker: negative MaxHistory %d", c.MaxHistory)
+	case c.Workers < 0:
+		return fmt.Errorf("tracker: negative Workers %d", c.Workers)
 	}
 	return nil
 }
@@ -130,22 +146,46 @@ func (b *base) adopt(tr *state.Track) {
 	tr.MaxHistory = b.cfg.MaxHistory
 }
 
-// advance applies one association: update the track, or coast on the
-// prediction. It reports whether a detection was used.
-func (b *base) advance(a association.Association) (used bool) {
+// update is the result of folding a detection into a track's prediction.
+type update struct {
+	post state.GaussianState
+	err  error
+	done bool // an update was attempted
+}
+
+// compute attempts the update an association calls for. It reads the
+// association and calls the updater, and changes nothing else, so several can
+// run at once.
+func (b *base) compute(a association.Association) update {
 	h := a.Hypothesis
-	if !h.Missed() {
-		post, err := b.cfg.Updater.Update(h.Prediction, *h.Detection)
-		if err == nil {
-			a.Track.Append(post, true)
+	if h.Missed() {
+		return update{}
+	}
+	post, err := b.cfg.Updater.Update(h.Prediction, *h.Detection)
+	return update{post: post, err: err, done: true}
+}
+
+// apply stores the result for an association: the update, or the prediction if
+// the association was a miss or the update was refused. It reports whether a
+// detection was used.
+func (b *base) apply(a association.Association, u update) (used bool) {
+	if u.done {
+		if u.err == nil {
+			a.Track.Append(u.post, true)
 			return true
 		}
 		if b.cfg.OnError != nil {
-			b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", err))
+			b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", u.err))
 		}
 	}
-	a.Track.Append(h.Prediction, false)
+	a.Track.Append(a.Hypothesis.Prediction, false)
 	return false
+}
+
+// advance applies one association: update the track, or coast on the
+// prediction. It reports whether a detection was used.
+func (b *base) advance(a association.Association) (used bool) {
+	return b.apply(a, b.compute(a))
 }
 
 // associate runs the configured associator over tracks and applies its answer
@@ -157,8 +197,16 @@ func (b *base) associate(tracks []*state.Track, dets []state.Detection, now time
 		if err != nil {
 			return nil, fmt.Errorf("tracker: association: %w", err)
 		}
-		for _, a := range assocs {
-			b.advanceMixture(a, dets, used)
+		if b.cfg.Workers <= 1 {
+			for _, a := range assocs {
+				b.applyMixture(a, b.computeMixture(a, dets), used)
+			}
+			return used, nil
+		}
+		outcomes := make([]mixtureOutcome, len(assocs))
+		par.ForEach(len(assocs), b.cfg.Workers, func(i int) { outcomes[i] = b.computeMixture(assocs[i], dets) })
+		for i, a := range assocs {
+			b.applyMixture(a, outcomes[i], used)
 		}
 		return used, nil
 	}
@@ -166,24 +214,43 @@ func (b *base) associate(tracks []*state.Track, dets []state.Detection, now time
 	if err != nil {
 		return nil, fmt.Errorf("tracker: association: %w", err)
 	}
-	for _, a := range assocs {
-		if b.advance(a) {
+	if b.cfg.Workers <= 1 {
+		for _, a := range assocs {
+			if b.advance(a) {
+				used[detIndex(dets, a.Hypothesis.Detection)] = true
+			}
+		}
+		return used, nil
+	}
+	updates := make([]update, len(assocs))
+	par.ForEach(len(assocs), b.cfg.Workers, func(i int) { updates[i] = b.compute(assocs[i]) })
+	for i, a := range assocs {
+		if b.apply(a, updates[i]) {
 			used[detIndex(dets, a.Hypothesis.Detection)] = true
 		}
 	}
 	return used, nil
 }
 
-// advanceMixture applies a probabilistic association, as Stone Soup's mixture
-// trackers do: each detection hypothesis updates the prediction, the missed
-// hypothesis keeps it, and the results are merged with the hypotheses'
+// mixtureOutcome is what a probabilistic association does to its track.
+type mixtureOutcome struct {
+	est     state.GaussianState
+	updated bool
+	err     error // non-nil: report it and coast on the prediction
+	claimed []int // detections that count as used
+}
+
+// computeMixture works out a probabilistic association, as Stone Soup's
+// mixture trackers do: each detection hypothesis updates the prediction, the
+// missed hypothesis keeps it, and the results are merged with the hypotheses'
 // probabilities into one Gaussian. The estimate counts as an update, and the
 // detections count as used, if some detection is more probable than a missed
 // detection (see Config.ClaimBestOnly for which ones count as used); otherwise
 // the merged estimate is stored as a prediction.
 //
-// If any of the updates is refused, the track coasts on its prediction.
-func (b *base) advanceMixture(a association.MixtureAssociation, dets []state.Detection, used []bool) {
+// If any of the updates is refused, the track coasts on its prediction. It
+// changes nothing but what it returns, so several can run at once.
+func (b *base) computeMixture(a association.MixtureAssociation, dets []state.Detection) mixtureOutcome {
 	comps := make([]state.GaussianState, len(a.Hypotheses))
 	weights := make([]float64, len(a.Hypotheses))
 	missedW := a.Hypotheses[0].Weight
@@ -196,11 +263,7 @@ func (b *base) advanceMixture(a association.MixtureAssociation, dets []state.Det
 		}
 		post, err := b.cfg.Updater.Update(wh.Hypothesis.Prediction, *wh.Hypothesis.Detection)
 		if err != nil {
-			if b.cfg.OnError != nil {
-				b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", err))
-			}
-			a.Track.Append(a.Hypotheses[0].Hypothesis.Prediction, false)
-			return
+			return mixtureOutcome{err: fmt.Errorf("update refused, coasting on the prediction: %w", err)}
 		}
 		comps[i] = post
 		if wh.Weight > missedW {
@@ -209,26 +272,39 @@ func (b *base) advanceMixture(a association.MixtureAssociation, dets []state.Det
 	}
 	merged, err := filter.ReduceMixture(comps, weights)
 	if err != nil {
-		if b.cfg.OnError != nil {
-			b.cfg.OnError(a.Track, fmt.Errorf("merging the hypotheses failed, coasting on the prediction: %w", err))
-		}
-		a.Track.Append(a.Hypotheses[0].Hypothesis.Prediction, false)
-		return
+		return mixtureOutcome{err: fmt.Errorf("merging the hypotheses failed, coasting on the prediction: %w", err)}
 	}
-	a.Track.Append(merged, updated)
+	out := mixtureOutcome{est: merged, updated: updated}
 	best := -1
 	for i, wh := range a.Hypotheses {
 		if i == 0 || wh.Weight <= missedW {
 			continue
 		}
 		if !b.cfg.ClaimBestOnly {
-			used[detIndex(dets, wh.Hypothesis.Detection)] = true
+			out.claimed = append(out.claimed, detIndex(dets, wh.Hypothesis.Detection))
 		} else if best < 0 || wh.Weight > a.Hypotheses[best].Weight {
 			best = i
 		}
 	}
 	if best >= 0 {
-		used[detIndex(dets, a.Hypotheses[best].Hypothesis.Detection)] = true
+		out.claimed = append(out.claimed, detIndex(dets, a.Hypotheses[best].Hypothesis.Detection))
+	}
+	return out
+}
+
+// applyMixture stores the outcome of a probabilistic association in its track
+// and marks the detections it used.
+func (b *base) applyMixture(a association.MixtureAssociation, o mixtureOutcome, used []bool) {
+	if o.err != nil {
+		if b.cfg.OnError != nil {
+			b.cfg.OnError(a.Track, o.err)
+		}
+		a.Track.Append(a.Hypotheses[0].Hypothesis.Prediction, false)
+		return
+	}
+	a.Track.Append(o.est, o.updated)
+	for _, d := range o.claimed {
+		used[d] = true
 	}
 }
 
@@ -361,10 +437,8 @@ func (s *SingleTarget) Step(now time.Time, dets []state.Detection) ([]*state.Tra
 
 // detIndex returns the index of the element of dets that p points at.
 func detIndex(dets []state.Detection, p *state.Detection) int {
-	for i := range dets {
-		if p == &dets[i] {
-			return i
-		}
+	if i := ptrindex.Detection(dets, p); i >= 0 {
+		return i
 	}
 	panic("tracker: hypothesis does not point into the detection slice")
 }

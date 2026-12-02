@@ -23,7 +23,11 @@ func SigmaPointsForTest(mean *mat.VecDense, covar *mat.SymDense, p UKFParams) Si
 func (s SigmaSetForTest) WeightedMean() []float64 {
 	out := make([]float64, s.n)
 	for r := 0; r < s.n; r++ {
-		out[r] = weightedMean(mat.Row(nil, r, s.set.pts), s.Wm)
+		row := make([]float64, len(s.Wm))
+		for i := range row {
+			row[i] = s.set.at(r, i)
+		}
+		out[r] = weightedMean(row, s.Wm)
 	}
 	return out
 }
@@ -35,7 +39,7 @@ func (s SigmaSetForTest) WeightedCovar() [][]float64 {
 		out[i] = make([]float64, s.n)
 		for j := range out[i] {
 			for k := range s.Wc {
-				out[i][j] += s.Wc[k] * (s.set.pts.At(i, k) - s.Mean.AtVec(i)) * (s.set.pts.At(j, k) - s.Mean.AtVec(j))
+				out[i][j] += s.Wc[k] * (s.set.at(i, k) - s.Mean.AtVec(i)) * (s.set.at(j, k) - s.Mean.AtVec(j))
 			}
 		}
 	}

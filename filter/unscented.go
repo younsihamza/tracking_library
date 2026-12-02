@@ -48,22 +48,31 @@ func (p *UnscentedKalmanPredictor) Predict(prior state.GaussianState, t time.Tim
 	sp := sigmaPoints(prior.Mean, prior.Covar, p.params)
 
 	nPts := 2*n + 1
-	prop := mat.NewDense(n, nPts, nil)
+	prop := make([]float64, nPts*n) // propagated points, one after another
 	for i := 0; i < nPts; i++ {
-		prop.SetCol(i, p.transition.Function(sp.point(i), dt).RawVector().Data)
+		y := p.transition.Function(sp.point(i), dt)
+		for r := 0; r < n; r++ {
+			prop[i*n+r] = y.AtVec(r)
+		}
 	}
 
 	mean := mat.NewVecDense(n, nil)
 	for r := 0; r < n; r++ {
-		mean.SetVec(r, weightedMean(mat.Row(nil, r, prop), sp.wm))
+		var s, ws float64 // Σ wᵢ vᵢ / Σ wᵢ, as numpy.average does
+		for i := 0; i < nPts; i++ {
+			s += sp.wm[i] * prop[i*n+r]
+			ws += sp.wm[i]
+		}
+		mean.SetVec(r, s/ws)
 	}
 
 	// P⁻ = D diag(Wc) Dᵀ + Q, with D the deviations of the propagated points.
-	d := mat.NewDense(n, nPts, nil)
-	dw := mat.NewDense(n, nPts, nil)
+	both := make([]float64, 2*n*nPts)
+	d := mat.NewDense(n, nPts, both[:n*nPts])
+	dw := mat.NewDense(n, nPts, both[n*nPts:])
 	for i := 0; i < nPts; i++ {
 		for r := 0; r < n; r++ {
-			v := prop.At(r, i) - mean.AtVec(r)
+			v := prop[i*n+r] - mean.AtVec(r)
 			d.Set(r, i, v)
 			dw.Set(r, i, v*sp.wc[i])
 		}
@@ -132,20 +141,28 @@ func (u *UnscentedKalmanUpdater) PredictMeasurement(pred state.GaussianState, m 
 	sp := sigmaPoints(pred.Mean, pred.Covar, u.params)
 	nPts := 2*n + 1
 
-	zs := mat.NewDense(nm, nPts, nil)
+	zs := make([]float64, nPts*nm) // the measured points, one after another
 	for i := 0; i < nPts; i++ {
-		zs.SetCol(i, m.Function(sp.point(i)).RawVector().Data)
+		z := m.Function(sp.point(i))
+		for r := 0; r < nm; r++ {
+			zs[i*nm+r] = z.AtVec(r)
+		}
 	}
 
-	angular := make(map[int]bool)
+	angular := make([]bool, nm)
 	if am, ok := m.(models.AngularMeasurement); ok {
 		for _, idx := range am.AngleIndices() {
-			angular[idx] = true
+			if idx >= 0 && idx < nm {
+				angular[idx] = true
+			}
 		}
 	}
 	zMean := mat.NewVecDense(nm, nil)
+	row := make([]float64, nPts)
 	for r := 0; r < nm; r++ {
-		row := mat.Row(nil, r, zs)
+		for i := 0; i < nPts; i++ {
+			row[i] = zs[i*nm+r]
+		}
 		if angular[r] {
 			zMean.SetVec(r, mathutil.CircularMean(row, sp.wm))
 		} else {
@@ -153,17 +170,18 @@ func (u *UnscentedKalmanUpdater) PredictMeasurement(pred state.GaussianState, m 
 		}
 	}
 
-	dz := mat.NewDense(nm, nPts, nil)  // Zᵢ − ẑ through Residual
-	dzw := mat.NewDense(nm, nPts, nil) // the same, scaled by Wcᵢ
-	dx := mat.NewDense(n, nPts, nil)   // χᵢ − x⁻, scaled by Wcᵢ
+	all := make([]float64, (2*nm+n)*nPts)
+	dz := mat.NewDense(nm, nPts, all[:nm*nPts])           // Zᵢ − ẑ through Residual
+	dzw := mat.NewDense(nm, nPts, all[nm*nPts:2*nm*nPts]) // the same, scaled by Wcᵢ
+	dx := mat.NewDense(n, nPts, all[2*nm*nPts:])          // χᵢ − x⁻, scaled by Wcᵢ
 	for i := 0; i < nPts; i++ {
-		res := m.Residual(mat.NewVecDense(nm, mat.Col(nil, i, zs)), zMean)
+		res := m.Residual(mat.NewVecDense(nm, zs[i*nm:(i+1)*nm:(i+1)*nm]), zMean)
 		for r := 0; r < nm; r++ {
 			dz.Set(r, i, res.AtVec(r))
 			dzw.Set(r, i, res.AtVec(r)*sp.wc[i])
 		}
 		for r := 0; r < n; r++ {
-			dx.Set(r, i, (sp.pts.At(r, i)-pred.Mean.AtVec(r))*sp.wc[i])
+			dx.Set(r, i, (sp.at(r, i)-pred.Mean.AtVec(r))*sp.wc[i])
 		}
 	}
 	var pzz, pxz mat.Dense

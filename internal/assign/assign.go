@@ -100,14 +100,15 @@ func solveWide(a [][]float64, n, m int) ([]int, error) {
 	v := make([]float64, m+1)
 	p := make([]int, m+1)   // p[j] = row matched to column j (1-based), 0 = free
 	way := make([]int, m+1) // way[j] = previous column on the augmenting path
+	minv := make([]float64, m+1)
+	used := make([]bool, m+1)
 
 	for i := 1; i <= n; i++ {
 		p[0] = i
 		j0 := 0
-		minv := make([]float64, m+1)
-		used := make([]bool, m+1)
-		for j := range minv {
+		for j := range minv { // reset for this row; one allocation serves every row
 			minv[j] = inf
+			used[j] = false
 		}
 		for {
 			used[j0] = true

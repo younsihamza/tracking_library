@@ -23,9 +23,12 @@ type UKFParams struct {
 // validate checks the parameters against a state dimension n. The scaling
 // c = n + λ = α²(n+κ) must be positive for the sigma point spread to be real.
 func (p UKFParams) validate(n int) error {
-	for name, v := range map[string]float64{"alpha": p.Alpha, "beta": p.Beta, "kappa": p.Kappa} {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("filter: UKF %s must be finite, got %v", name, v)
+	for _, v := range [...]struct {
+		name string
+		val  float64
+	}{{"alpha", p.Alpha}, {"beta", p.Beta}, {"kappa", p.Kappa}} {
+		if math.IsNaN(v.val) || math.IsInf(v.val, 0) {
+			return fmt.Errorf("filter: UKF %s must be finite, got %v", v.name, v.val)
 		}
 	}
 	if p.Alpha <= 0 {
@@ -37,17 +40,25 @@ func (p UKFParams) validate(n int) error {
 	return nil
 }
 
-// sigmaSet is a set of 2n+1 sigma points with their weights.
+// sigmaSet is a set of 2n+1 sigma points with their weights. The points are
+// stored one after another: point i occupies pts[i*n : (i+1)*n], and point 0
+// is the mean.
 type sigmaSet struct {
-	pts *mat.Dense // n × (2n+1); column 0 is the mean
-	wm  []float64  // mean weights
-	wc  []float64  // covariance weights
+	n   int
+	pts []float64
+	wm  []float64 // mean weights
+	wc  []float64 // covariance weights
 }
 
+// point returns sigma point i as a vector that shares the set's storage. The
+// models only read their input, as they must since the predictors hand them the
+// prior mean itself.
 func (s sigmaSet) point(i int) *mat.VecDense {
-	n, _ := s.pts.Dims()
-	return mat.NewVecDense(n, mat.Col(nil, i, s.pts))
+	return mat.NewVecDense(s.n, s.pts[i*s.n:(i+1)*s.n:(i+1)*s.n])
 }
+
+// at returns component r of sigma point i.
+func (s sigmaSet) at(r, i int) float64 { return s.pts[i*s.n+r] }
 
 // sigmaPoints draws Merwe scaled sigma points from N(mean, covar):
 //
@@ -76,27 +87,29 @@ func sigmaPoints(mean *mat.VecDense, covar *mat.SymDense, p UKFParams) sigmaSet 
 	}
 
 	scale := math.Sqrt(c)
-	pts := mat.NewDense(n, 2*n+1, nil)
+	nPts := 2*n + 1
+	store := make([]float64, nPts*n+2*nPts) // the points, then Wm, then Wc
+	pts := store[:nPts*n]
 	for r := 0; r < n; r++ {
-		pts.Set(r, 0, mean.AtVec(r))
+		pts[r] = mean.AtVec(r)
 	}
 	for i := 0; i < n; i++ {
 		for r := 0; r < n; r++ {
 			d := scale * l.At(r, i)
-			pts.Set(r, 1+i, mean.AtVec(r)+d)
-			pts.Set(r, 1+n+i, mean.AtVec(r)-d)
+			pts[(1+i)*n+r] = mean.AtVec(r) + d
+			pts[(1+n+i)*n+r] = mean.AtVec(r) - d
 		}
 	}
 
-	wm := make([]float64, 2*n+1)
-	wc := make([]float64, 2*n+1)
+	wm := store[nPts*n : nPts*n+nPts]
+	wc := store[nPts*n+nPts:]
 	for i := range wm {
 		wm[i] = 0.5 / c
 		wc[i] = 0.5 / c
 	}
 	wm[0] = lambda / c
 	wc[0] = lambda/c + (1 - a2 + p.Beta)
-	return sigmaSet{pts: pts, wm: wm, wc: wc}
+	return sigmaSet{n: n, pts: pts, wm: wm, wc: wc}
 }
 
 // weightedMean returns Σ wᵢ vᵢ / Σ wᵢ, as numpy.average does.

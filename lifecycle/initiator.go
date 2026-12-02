@@ -11,6 +11,7 @@ import (
 	"github.com/younsihamza/tracking_library/association"
 	"github.com/younsihamza/tracking_library/filter"
 	"github.com/younsihamza/tracking_library/internal/mathutil"
+	"github.com/younsihamza/tracking_library/internal/ptrindex"
 	"github.com/younsihamza/tracking_library/models"
 	"github.com/younsihamza/tracking_library/state"
 )
@@ -262,10 +263,8 @@ func (m *MultiMeasurementInitiator) Initiate(dets []state.Detection, now time.Ti
 
 // indexOf returns the index of the element of dets that p points at.
 func indexOf(dets []state.Detection, p *state.Detection) int {
-	for i := range dets {
-		if p == &dets[i] {
-			return i
-		}
+	if i := ptrindex.Detection(dets, p); i >= 0 {
+		return i
 	}
 	panic("lifecycle: hypothesis does not point into the detection slice")
 }

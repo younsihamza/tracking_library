@@ -10,6 +10,7 @@ import (
 	"gonum.org/v1/gonum/mat"
 
 	"github.com/younsihamza/tracking_library/association"
+	"github.com/younsihamza/tracking_library/association/mht"
 	"github.com/younsihamza/tracking_library/filter"
 	"github.com/younsihamza/tracking_library/lifecycle"
 	"github.com/younsihamza/tracking_library/metrics"
@@ -25,7 +26,37 @@ import (
 // per run, over many seeded runs.
 func closePair(t *testing.T, associator string, sep, pd float64, runs int) (gospa, switches float64) {
 	t.Helper()
+	return pairScene(t, associator, []float64{0, 2, 0, 0}, []float64{0, 2, sep, 0}, pd, runs)
+}
+
+// pairScene tracks two targets starting at startA and startB ([x, vx, y, vy]),
+// as closePair describes, and returns the mean GOSPA per scan and the mean
+// number of identity switches per run.
+func pairScene(t *testing.T, associator string, startA, startB []float64, pd float64, runs int) (gospa, switches float64) {
+	t.Helper()
+	r := pairSceneFull(t, associator, startA, startB, pd, runs)
+	return r.gospa, r.switches
+}
+
+// sceneResult holds pairSceneFull's means per run. For MHT, the committed
+// figures score the associations as finally decided (Commit.State), which MHT
+// reports Window−1 scans late; gospa and switches score the live estimates the
+// tracker held at each scan.
+type sceneResult struct {
+	gospa, switches                   float64
+	committedGOSPA, committedSwitches float64
+}
+
+func pairSceneFull(t *testing.T, associator string, startA, startB []float64, pd float64, runs int) sceneResult {
+	t.Helper()
+	var gospa, switches, cGOSPA, cSwitches float64
 	for run := 0; run < runs; run++ {
+		type committed struct {
+			id   string
+			x, y float64
+		}
+		commits := map[time.Time][]committed{}
+		var mhtAssoc *mht.Associator
 		cvx, _ := models.NewConstantVelocity(0.02)
 		cvy, _ := models.NewConstantVelocity(0.02)
 		tm, _ := models.NewCombined(cvx, cvy)
@@ -65,6 +96,22 @@ func closePair(t *testing.T, associator string, sep, pd float64, runs int) (gosp
 				cfg.Mixture, _ = association.NewPDA(ph)
 			}
 		}
+		if window, isMHT := mhtWindow(associator); isMHT {
+			ph, err := association.NewPDAHypothesiser(pred, upd, association.PDAConfig{PDetect: pd, PGate: 0.99, ClutterDensity: 0.3 / (160 * 60)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mhtAssoc, err = mht.New(mht.Config{Hypothesiser: ph, Updater: upd, Window: window, OnCommit: func(c mht.Commit) {
+				commits[c.Time] = append(commits[c.Time], committed{c.Track.ID, c.State.Mean.AtVec(0), c.State.Mean.AtVec(2)})
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Associator = mhtAssoc
+		}
+		deletedAt := map[string]time.Time{}
+		var now time.Time
+		cfg.OnDelete = func(tk *state.Track) { deletedAt[tk.ID] = now }
 		tr, err := tracker.NewMultiTarget(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -72,13 +119,15 @@ func closePair(t *testing.T, associator string, sep, pd float64, runs int) (gosp
 
 		rng := rand.New(rand.NewPCG(uint64(run)+1, 99))
 		const steps = 50
-		a, _ := simulate.Path("A", tm, mat.NewVecDense(4, []float64{0, 2, 0, 0}), epoch, time.Second, steps, rng)
-		b, _ := simulate.Path("B", tm, mat.NewVecDense(4, []float64{0, 2, sep, 0}), epoch, time.Second, steps, rng)
+		a, _ := simulate.Path("A", tm, mat.NewVecDense(4, startA), epoch, time.Second, steps, rng)
+		b, _ := simulate.Path("B", tm, mat.NewVecDense(4, startB), epoch, time.Second, steps, rng)
 		det, _ := simulate.NewDetector(sensor, pd, 0.3, [][2]float64{{-20, 140}, {-30, 30}}, rng)
 
 		last := map[int]string{}
+		seen := map[string]bool{}
 		for k := 1; k <= steps; k++ {
 			scan := det.Detect(a[k].Time, []mat.Vector{a[k].State, b[k].State})
+			now = a[k].Time
 			tracks, err := tr.Step(a[k].Time, scan.Detections)
 			if err != nil {
 				t.Fatal(err)
@@ -86,6 +135,12 @@ func closePair(t *testing.T, associator string, sep, pd float64, runs int) (gosp
 			est := make([]mat.Vector, len(tracks))
 			for i, tk := range tracks {
 				est[i] = mat.NewVecDense(2, []float64{tk.Last().Mean.AtVec(0), tk.Last().Mean.AtVec(2)})
+				// A new track's first estimate comes from the initiator, not from
+				// MHT, so it is never committed; it counts as final.
+				if mhtAssoc != nil && !seen[tk.ID] {
+					seen[tk.ID] = true
+					commits[a[k].Time] = append(commits[a[k].Time], committed{tk.ID, tk.Last().Mean.AtVec(0), tk.Last().Mean.AtVec(2)})
+				}
 			}
 			truth := []mat.Vector{
 				mat.NewVecDense(2, []float64{a[k].State.AtVec(0), a[k].State.AtVec(2)}),
@@ -106,8 +161,45 @@ func closePair(t *testing.T, associator string, sep, pd float64, runs int) (gosp
 				last[j] = tracks[e].ID
 			}
 		}
+		if mhtAssoc == nil {
+			continue
+		}
+		mhtAssoc.Flush()
+		lastC := map[int]string{}
+		for k := 1; k <= steps; k++ {
+			// Like the live output, leave out a track from the scan it was deleted on.
+			var cs []committed
+			for _, c := range commits[a[k].Time] {
+				if d, gone := deletedAt[c.id]; !gone || a[k].Time.Before(d) {
+					cs = append(cs, c)
+				}
+			}
+			est := make([]mat.Vector, len(cs))
+			for i, c := range cs {
+				est[i] = mat.NewVecDense(2, []float64{c.x, c.y})
+			}
+			truth := []mat.Vector{
+				mat.NewVecDense(2, []float64{a[k].State.AtVec(0), a[k].State.AtVec(2)}),
+				mat.NewVecDense(2, []float64{b[k].State.AtVec(0), b[k].State.AtVec(2)}),
+			}
+			g, err := metrics.GOSPA(est, truth, 15, 2, metrics.Euclidean(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cGOSPA += g.Distance / steps
+			for j, e := range g.Assignment {
+				if e < 0 {
+					continue
+				}
+				if prev, ok := lastC[j]; ok && prev != cs[e].id {
+					cSwitches++
+				}
+				lastC[j] = cs[e].id
+			}
+		}
 	}
-	return gospa / float64(runs), switches / float64(runs)
+	n := float64(runs)
+	return sceneResult{gospa / n, switches / n, cGOSPA / n, cSwitches / n}
 }
 
 // TestGNNHelpsCloselySpacedTargets measures what global assignment buys in the
@@ -172,4 +264,16 @@ func TestProbabilisticTrackersOnCloselySpacedTargets(t *testing.T) {
 			t.Errorf("separation %.0f m: JPDA (best-only) %.3f is more than 5%% worse than the best deterministic associator", sep, scores["jpda-best"])
 		}
 	}
+}
+
+// mhtWindow reads "mht" (window 3) or "mht<N>" (window N).
+func mhtWindow(associator string) (int, bool) {
+	if associator == "mht" {
+		return 3, true
+	}
+	var n int
+	if _, err := fmt.Sscanf(associator, "mht%d", &n); err == nil && n > 0 {
+		return n, true
+	}
+	return 0, false
 }

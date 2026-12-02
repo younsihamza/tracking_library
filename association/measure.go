@@ -59,6 +59,16 @@ func squaredMahalanobis(mp state.MeasurementPrediction, det state.Detection, m m
 	return mat.Dot(nu, &sol), nil
 }
 
+// d2Measure is implemented by the measures that are a function of the squared
+// Mahalanobis distance, which lets a hypothesiser share one factorisation of
+// the innovation covariance between detections and pre-gate cheaply.
+type d2Measure interface {
+	// fromD2 is the measure's value for a squared Mahalanobis distance.
+	fromD2(d2 float64) float64
+	// gateD2 converts a threshold on the measure to one on the squared distance.
+	gateD2(gate float64) float64
+}
+
 // Mahalanobis is the Mahalanobis distance sqrt(νᵀ S⁻¹ ν), Stone Soup's
 // Mahalanobis measure. Gate on it with MahalanobisGate, which returns a
 // threshold in the same (unsquared) units.
@@ -73,6 +83,9 @@ func (Mahalanobis) Distance(mp state.MeasurementPrediction, det state.Detection,
 	return math.Sqrt(math.Max(d2, 0)), nil
 }
 
+func (Mahalanobis) fromD2(d2 float64) float64 { return math.Sqrt(math.Max(d2, 0)) }
+func (Mahalanobis) gateD2(g float64) float64  { return g * g }
+
 // SquaredMahalanobis is νᵀ S⁻¹ ν, Stone Soup's SquaredMahalanobis measure,
 // whose values are compared directly with chi-square quantiles.
 type SquaredMahalanobis struct{}
@@ -81,6 +94,9 @@ type SquaredMahalanobis struct{}
 func (SquaredMahalanobis) Distance(mp state.MeasurementPrediction, det state.Detection, m models.MeasurementModel) (float64, error) {
 	return squaredMahalanobis(mp, det, m)
 }
+
+func (SquaredMahalanobis) fromD2(d2 float64) float64 { return d2 }
+func (SquaredMahalanobis) gateD2(g float64) float64  { return g }
 
 // Euclidean is the plain norm of the innovation, ‖ν‖. It ignores the
 // uncertainty of the prediction and mixes the units of the measurement
