@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/younsihamza/tracking_library/internal/assign"
+	"github.com/younsihamza/tracking_library/logging"
 )
 
 // usage identifies a detection of a scan within the window.
@@ -50,6 +51,8 @@ func (a *Associator) choose(ts []*tree) error {
 			a.stats.SearchNodes += nodes
 			if exhausted {
 				a.stats.BudgetExhausted++
+				a.log.Log(logging.Warn, "search budget exhausted, using the best solution found",
+					"scan", a.scan, "cluster", len(cl), "nodes", nodes, "budget", a.cfg.MaxSearchNodes)
 			}
 		}
 		for k, ti := range cl {

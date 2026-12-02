@@ -29,17 +29,18 @@ You give the library a motion model (how targets move), a measurement model (wha
 |---|---|
 | Linear Kalman, extended (EKF) and unscented (UKF) filters; RTS smoother for recorded tracks; IMM for manoeuvring targets; particle filter for non-Gaussian problems | IMM and particle filter inside the tracker (they are standalone filters) |
 | Constant-velocity, constant-acceleration and random-walk motion, combinable per axis | 3D elevation/bearing/range, sensor rotation |
-| Linear sensors; 2D bearing-range sensor | Nonlinear motion models |
-| Measures (Mahalanobis, Euclidean), gating, hypotheses | A logging interface |
+| Linear sensors; 2D bearing-range sensor | |
+| Measures (Mahalanobis, Euclidean), gating, hypotheses | Nonlinear motion models (beyond known turn rate) |
 | Nearest-neighbour and global nearest-neighbour (optimal assignment) association | Faster JPDA for dense scenes (EHM, belief propagation) |
 | PDA and JPDA probabilistic association, with a Gaussian-mixture tracker | Faster MHT for large clusters (better bounds, Lagrangian relaxation) |
 | Multi-hypothesis tracking (MHT): association decided a few scans late | |
 | Track initiation (single-point, measurement-inversion, confirm-before-release) and deletion | |
 | Single- and multi-target tracker loops | |
 | Seeded simulators; OSPA and GOSPA tracking metrics | |
+| Logging through one small interface (`logging.Logger`), with a `log/slog` adapter | |
 | Opt-in parallel per-track work (`WithWorkers`, `Config.Workers`), identical results for any worker count | |
 
-The library is at `v0.x`: the API may still change.
+The library is at `v0.9.0`, a release candidate for `v1.0.0`: the API is meant to be frozen from here, and only fixes found while integrating it in a service should change it (see the [changelog](../CHANGELOG.md)).
 
 ## 2. Install
 
@@ -691,7 +692,7 @@ scan 40: 3 detections -> 1 tracks
 
 - Every detection must be stamped with the scan time, and the scan time must not be earlier than the previous scan's. Otherwise it returns an error (`tracker.ErrOutOfOrder` for time going backwards) and changes nothing. Scans at the same time are allowed; an empty scan is valid and makes every track coast.
 - It returns the tracks that exist afterwards. The slice is a copy; the tracks themselves are live and are updated by later scans.
-- A track whose update the filter refuses coasts on its prediction for that scan. That is not an error, so set `OnError` to see it; without it these are silent.
+- A track whose update the filter refuses coasts on its prediction for that scan. That is not an error, so set `OnError` or a `Logger` (section 9.2) to see it; without one of them these are silent.
 - The tracker is **not safe for concurrent use**: call `Step` from one goroutine at a time, or guard it with a mutex.
 
 With `Config.Mixture` set (section 8.4) instead of `Associator`, the tracker applies a probabilistic association the way Stone Soup's mixture trackers do, and `NewSingleTarget` works the same way.
@@ -780,6 +781,23 @@ go test ./tracker -run '^$' -bench 'TrackerStep/kf/gnn/500tracks' -benchtime 30x
 go tool pprof -top -cum tracker.test cpu.prof
 ```
 
+### 9.2 Logging
+
+The library imports no logger and prints nothing. To see what the tracker is doing, give `tracker.Config` a `Logger`, a one-method interface from the `logging` package that you implement with the logger your service already uses:
+
+```go
+cfg.Logger = logging.Slog(slog.Default()) // log/slog; nil means silent
+```
+
+| Level | Event | Fields |
+|---|---|---|
+| Info | `track started` | `track`, `time` |
+| Info | `track deleted` | `track`, `time`, `estimates` |
+| Warn | `update refused` (the filter refused a detection and the track coasts; also reported to `OnError`) | `track`, `error` |
+| Debug | `scan` (one summary per `Step`) | `time`, `detections`, `unclaimed`, `tracks` (after deletions, before births), `deleted`, `started` |
+
+`mht.Config.Logger` adds a Warn when a cluster's search runs out of `MaxSearchNodes` (`scan`, `cluster`, `nodes`, `budget`) and a Debug for each history dropped because a filter refused its update. Logging never changes what the tracker computes: a test runs the same scenes with and without a logger and compares every track. The logger is called from the goroutine that called `Step` or `Associate`, also when `Workers` is above 1. For another logger, implement `Log(level logging.Level, msg string, kv ...any)`; the package comment shows a zap adapter. Runnable: [`examples/logging`](../examples/logging/main.go).
+
 ## 10. Simulating data and scoring a tracker
 
 ### 10.1 Simulating
@@ -867,7 +885,7 @@ The test suite uses the same statistics (`filter/kalman_consistency_test.go`) an
 - `association.GNN`: an infeasible assignment (see section 8.3). `association.NewPDAHypothesiser`: `PDetect` outside (0, 1], `PGate` outside (0, 1), a negative or non-finite clutter density, or `IncludeAll` without a density. `association.JPDA`: `ErrTooManyHypotheses` when a cluster of competing tracks has more joint events than the limit. `mht.New`: a hypothesiser without a fixed clutter density, a window below 1, negative caps or budget. `filter.NewIMM` / `NewIMMState`: no modes, a nil filter, a switching matrix that is not square, not in [0, 1] or whose rows do not sum to 1; mode estimates of different dimension or time; invalid probabilities. `IMM.Update`: a mode refusing the update (innovation covariance not positive definite, detection not matching the model) or a detection impossible under every mode. `models.NewKnownTurnRate`: negative noise or a non-finite rate. Particle filter: `NewParticleState` (no particles, mismatched dimensions or weight count, non-finite values, all weights zero), `NewParticleUpdater` (no model or likelihood, no resampler, `ESSFraction` outside (0, 1], no generator), and `Update` for a detection of the wrong length or impossible for every particle. `filter.RTSSmoother.Smooth`: an empty track, a state of the wrong dimension, times going backwards, or a predicted covariance that is not positive definite (the track was filtered with another model). `metrics`: a non-finite or non-positive cutoff, an order below 1, a nil distance, or a distance function that returns NaN or a negative number.
 - `tracker.Step`: a scan earlier than the previous one (`tracker.ErrOutOfOrder`), a detection not stamped with the scan time, a detection with no measurement, and failures from the associator or initiator. When it fails, nothing has changed.
 
-When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called, if you set it. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
+When `Update` returns an error, nothing was modified. Inside the tracker a refused update is not fatal: the track coasts on its prediction for that scan and `Config.OnError` is called and a Warn is logged, if you set either. For the EKF this is the only safe outcome at zero range, where bearing is undefined. The UKF has no Jacobian and returns a finite (though weak) answer there.
 
 **Panics** (these indicate a bug in the calling code; they are not data errors):
 
@@ -1075,4 +1093,4 @@ Output is deterministic for a given Stone Soup version, which each file records.
 
 **Adding a component** (a new model or filter): read Stone Soup's implementation first, write the maths down, implement it behind the existing interface with a validating constructor, add a scenario to `scripts/gen_fixtures.py` (and to the sweep if it fits), then write the replay test plus invariant tests (covariance stays symmetric positive definite, a zero-length predict is a no-op, inputs are never mutated).
 
-**Licence and attribution.** The test fixtures are generated by Stone Soup (MIT, © Dstl and others); its licence text is in [`NOTICE`](../NOTICE). The repository has no licence file of its own yet.
+**Licence and attribution.** The test fixtures are generated by Stone Soup (MIT, © Dstl and others); its licence text is in [`NOTICE`](../NOTICE). The library itself is MIT-licensed (see [`LICENSE`](../LICENSE)).

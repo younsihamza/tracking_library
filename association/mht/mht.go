@@ -33,6 +33,7 @@ import (
 	"github.com/younsihamza/tracking_library/association"
 	"github.com/younsihamza/tracking_library/filter"
 	"github.com/younsihamza/tracking_library/internal/ptrindex"
+	"github.com/younsihamza/tracking_library/logging"
 	"github.com/younsihamza/tracking_library/state"
 )
 
@@ -61,6 +62,11 @@ type Config struct {
 	MaxSearchNodes int
 	// OnCommit, if set, is called for each association as it becomes final.
 	OnCommit func(Commit)
+	// Logger, if set, receives a Warn event when a cluster's search runs out of
+	// MaxSearchNodes (the best solution found so far is used) and a Debug event
+	// for each history dropped because the filter refused its update. It is
+	// called from the goroutine that called Associate. Nil is silent.
+	Logger logging.Logger
 }
 
 // DefaultMaxSearchNodes is the search budget per cluster when none is given.
@@ -119,6 +125,7 @@ type tree struct {
 // Associator is a track-oriented MHT. It is not safe for concurrent use.
 type Associator struct {
 	cfg   Config
+	log   logging.Logger
 	trees map[*state.Track]*tree
 	order []*state.Track // insertion order, for deterministic iteration
 	scan  int
@@ -152,7 +159,7 @@ func New(cfg Config) (*Associator, error) {
 	if cfg.MaxSearchNodes == 0 {
 		cfg.MaxSearchNodes = DefaultMaxSearchNodes
 	}
-	return &Associator{cfg: cfg, trees: map[*state.Track]*tree{}}, nil
+	return &Associator{cfg: cfg, log: logging.Or(cfg.Logger), trees: map[*state.Track]*tree{}}, nil
 }
 
 // Stats returns the counters accumulated so far.
@@ -258,6 +265,7 @@ func (a *Associator) expand(tr *tree, scan *association.Scan, t time.Time) error
 				post, err := a.cfg.Updater.Update(h.Hypothesis.Prediction, *h.Hypothesis.Detection)
 				if err != nil {
 					a.stats.RefusedUpdates++
+					a.log.Log(logging.Debug, "history dropped: update refused", "track", tr.track.ID, "scan", a.scan, "error", err)
 					continue
 				}
 				c.est, c.det = post, h.Hypothesis.Detection

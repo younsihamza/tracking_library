@@ -18,6 +18,7 @@ import (
 	"github.com/younsihamza/tracking_library/internal/par"
 	"github.com/younsihamza/tracking_library/internal/ptrindex"
 	"github.com/younsihamza/tracking_library/lifecycle"
+	"github.com/younsihamza/tracking_library/logging"
 	"github.com/younsihamza/tracking_library/state"
 )
 
@@ -83,9 +84,14 @@ type Config struct {
 	OnDelete func(*state.Track)
 	// OnError, if set, is called for problems that do not stop the scan: an
 	// update the filter refused, in which case the track coasts on its
-	// prediction for that scan. Without it these are silent, so a service should
-	// set it, at least to log and count them.
+	// prediction for that scan. Without it, and without a Logger, these are
+	// silent, so a service should set one of them, to log and count them.
 	OnError func(*state.Track, error)
+	// Logger, if set, receives the tracker's events: at Info a track started or
+	// deleted, at Warn an update the filter refused (the same event as OnError),
+	// and at Debug a summary of each scan. It is called from the goroutine that
+	// called Step. Nil is silent; see package logging for adapters.
+	Logger logging.Logger
 }
 
 func (c *Config) validate() error {
@@ -111,6 +117,7 @@ func (c *Config) validate() error {
 // base holds what both trackers share.
 type base struct {
 	cfg    Config
+	log    logging.Logger
 	nextID int
 	last   time.Time
 	seen   bool
@@ -174,8 +181,10 @@ func (b *base) apply(a association.Association, u update) (used bool) {
 			a.Track.Append(u.post, true)
 			return true
 		}
+		err := fmt.Errorf("update refused, coasting on the prediction: %w", u.err)
+		b.log.Log(logging.Warn, "update refused", "track", a.Track.ID, "error", err)
 		if b.cfg.OnError != nil {
-			b.cfg.OnError(a.Track, fmt.Errorf("update refused, coasting on the prediction: %w", u.err))
+			b.cfg.OnError(a.Track, err)
 		}
 	}
 	a.Track.Append(a.Hypothesis.Prediction, false)
@@ -296,6 +305,7 @@ func (b *base) computeMixture(a association.MixtureAssociation, dets []state.Det
 // and marks the detections it used.
 func (b *base) applyMixture(a association.MixtureAssociation, o mixtureOutcome, used []bool) {
 	if o.err != nil {
+		b.log.Log(logging.Warn, "update refused", "track", a.Track.ID, "error", o.err)
 		if b.cfg.OnError != nil {
 			b.cfg.OnError(a.Track, o.err)
 		}
@@ -320,7 +330,7 @@ func NewMultiTarget(cfg Config) (*MultiTarget, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &MultiTarget{base: base{cfg: cfg}}, nil
+	return &MultiTarget{base: base{cfg: cfg, log: logging.Or(cfg.Logger)}}, nil
 }
 
 // Tracks returns the current tracks. The slice is a copy; the tracks are live.
@@ -347,9 +357,12 @@ func (m *MultiTarget) Step(now time.Time, dets []state.Detection) ([]*state.Trac
 		}
 	}
 
+	deleted := 0
 	kept := m.tracks[:0]
 	for _, tr := range m.tracks {
 		if m.cfg.Deleter.ShouldDelete(tr, now) {
+			deleted++
+			m.log.Log(logging.Info, "track deleted", "track", tr.ID, "time", now, "estimates", tr.Len())
 			if m.cfg.OnDelete != nil {
 				m.cfg.OnDelete(tr)
 			}
@@ -365,6 +378,7 @@ func (m *MultiTarget) Step(now time.Time, dets []state.Detection) ([]*state.Trac
 			unclaimed = append(unclaimed, dets[i])
 		}
 	}
+	tracked := len(m.tracks) // after the deletions, before the new tracks
 	fresh, err := m.cfg.Initiator.Initiate(unclaimed, now)
 	if err != nil {
 		return nil, fmt.Errorf("tracker: initiation: %w", err)
@@ -372,7 +386,10 @@ func (m *MultiTarget) Step(now time.Time, dets []state.Detection) ([]*state.Trac
 	for _, tr := range fresh {
 		m.adopt(tr)
 		m.tracks = append(m.tracks, tr)
+		m.log.Log(logging.Info, "track started", "track", tr.ID, "time", now)
 	}
+	m.log.Log(logging.Debug, "scan", "time", now, "detections", len(dets), "unclaimed", len(unclaimed),
+		"tracks", tracked, "deleted", deleted, "started", len(fresh))
 
 	m.last, m.seen = now, true
 	return m.Tracks(), nil
@@ -395,7 +412,7 @@ func NewSingleTarget(cfg Config) (*SingleTarget, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &SingleTarget{base: base{cfg: cfg}}, nil
+	return &SingleTarget{base: base{cfg: cfg, log: logging.Or(cfg.Logger)}}, nil
 }
 
 // Track returns the current track, or nil.
@@ -413,6 +430,7 @@ func (s *SingleTarget) Step(now time.Time, dets []state.Detection) ([]*state.Tra
 		}
 	}
 	if s.track != nil && s.cfg.Deleter.ShouldDelete(s.track, now) {
+		s.log.Log(logging.Info, "track deleted", "track", s.track.ID, "time", now, "estimates", s.track.Len())
 		if s.cfg.OnDelete != nil {
 			s.cfg.OnDelete(s.track)
 		}
@@ -426,6 +444,7 @@ func (s *SingleTarget) Step(now time.Time, dets []state.Detection) ([]*state.Tra
 		if best := bestTrack(fresh); best != nil {
 			s.adopt(best)
 			s.track = best
+			s.log.Log(logging.Info, "track started", "track", best.ID, "time", now)
 		}
 	}
 	s.last, s.seen = now, true

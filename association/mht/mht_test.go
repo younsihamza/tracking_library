@@ -12,6 +12,7 @@ import (
 	"github.com/younsihamza/tracking_library/association"
 	"github.com/younsihamza/tracking_library/association/mht"
 	"github.com/younsihamza/tracking_library/filter"
+	"github.com/younsihamza/tracking_library/logging"
 	"github.com/younsihamza/tracking_library/models"
 	"github.com/younsihamza/tracking_library/simulate"
 	"github.com/younsihamza/tracking_library/state"
@@ -253,7 +254,13 @@ func TestCapsKeepTheChosenHistory(t *testing.T) {
 // previous choice extended by misses, or better) and counts the shortfall.
 func TestSearchBudgetFallsBack(t *testing.T) {
 	w := newWorld(t, 1e-3)
-	a, _ := mht.New(mht.Config{Hypothesiser: w.hyp, Updater: w.upd, Window: 3, MaxSearchNodes: 1})
+	var logged []string
+	a, _ := mht.New(mht.Config{Hypothesiser: w.hyp, Updater: w.upd, Window: 3, MaxSearchNodes: 1,
+		Logger: logging.Func(func(l logging.Level, msg string, kv ...any) {
+			if l == logging.Warn {
+				logged = append(logged, msg)
+			}
+		})})
 	tracks := []*state.Track{w.track(t, 0, 1, 0, 0), w.track(t, 0, 1, 2, 0), w.track(t, 0, 1, 4, 0)}
 	for k := 1; k <= 6; k++ {
 		var dets []state.Detection
@@ -277,6 +284,9 @@ func TestSearchBudgetFallsBack(t *testing.T) {
 	}
 	if a.Stats().BudgetExhausted == 0 {
 		t.Error("the exhausted budget was not counted")
+	}
+	if len(logged) != a.Stats().BudgetExhausted {
+		t.Errorf("%d warnings logged for %d exhausted searches", len(logged), a.Stats().BudgetExhausted)
 	}
 }
 
