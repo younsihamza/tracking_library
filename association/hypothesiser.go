@@ -25,7 +25,10 @@ type DistanceHypothesiser struct {
 	includeAll bool
 }
 
-var _ Hypothesiser = (*DistanceHypothesiser)(nil)
+var (
+	_ Hypothesiser     = (*DistanceHypothesiser)(nil)
+	_ ScanHypothesiser = (*DistanceHypothesiser)(nil)
+)
 
 // NewDistanceHypothesiser returns a hypothesiser. missedDistance is the gate
 // and the missed-detection distance; use math.Inf(1) for no gate. For the
@@ -55,6 +58,17 @@ func NewDistanceHypothesiser(p filter.Predictor, u filter.Updater, m Measure, mi
 // is already too far along a single coordinate is rejected without the full
 // test; the full test would have rejected it too.
 func (h *DistanceHypothesiser) Hypothesise(track *state.Track, dets []state.Detection, t time.Time) ([]state.Hypothesis, error) {
+	return h.hypothesise(track, dets, t, nil)
+}
+
+// HypothesiseScan implements ScanHypothesiser: the hypotheses Hypothesise
+// returns for the scan's detections, found without testing the detections the
+// scan shows to be out of the gate.
+func (h *DistanceHypothesiser) HypothesiseScan(track *state.Track, scan *Scan, t time.Time) ([]state.Hypothesis, error) {
+	return h.hypothesise(track, scan.dets, t, scan)
+}
+
+func (h *DistanceHypothesiser) hypothesise(track *state.Track, dets []state.Detection, t time.Time, scan *Scan) ([]state.Hypothesis, error) {
 	if track == nil || track.Len() == 0 {
 		return nil, errors.New("association: empty track")
 	}
@@ -69,7 +83,21 @@ func (h *DistanceHypothesiser) Hypothesise(track *state.Track, dets []state.Dete
 		bound = d2m.gateD2(h.missed)
 	}
 
-	for i := range dets {
+	// With a prepared scan, only the detections the gate may let through are
+	// visited, in the order of dets; the others would have been rejected.
+	var cand []int
+	useScan := scan != nil && factored && !h.includeAll
+	n := len(dets)
+	if useScan {
+		cand = scan.candidates(cache, func(*measEntry) float64 { return bound })
+		n = len(cand)
+	}
+
+	for k := 0; k < n; k++ {
+		i := k
+		if useScan {
+			i = cand[k]
+		}
 		det := &dets[i]
 		e := cache.entry(det)
 

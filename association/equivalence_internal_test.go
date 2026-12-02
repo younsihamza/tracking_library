@@ -305,7 +305,7 @@ func TestPDAHypothesiserEqualsThePlainAlgorithm(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, gerr := h.logWeights(sc.track, sc.dets, sc.t)
+				got, gerr := h.logWeights(sc.track, sc.dets, sc.t, nil)
 				want, werr := refLogWeights(h, sc.track, sc.dets, sc.t)
 				label := fmt.Sprintf("%s %+v", sc.general, cfg)
 				if (gerr == nil) != (werr == nil) || (gerr != nil && gerr.Error() != werr.Error()) {
@@ -347,7 +347,7 @@ func TestGateReportsBadInputLikeThePlainAlgorithm(t *testing.T) {
 			t.Errorf("%s: error %v, plain algorithm %v", name, gerr, werr)
 		}
 		pda, _ := NewPDAHypothesiser(sc.pred, sc.upd, PDAConfig{PDetect: 0.9, PGate: 0.99, ClutterDensity: 0.01})
-		_, gerr = pda.logWeights(sc.track, dets, sc.t)
+		_, gerr = pda.logWeights(sc.track, dets, sc.t, nil)
 		_, werr = refLogWeights(pda, sc.track, dets, sc.t)
 		if gerr == nil || werr == nil || gerr.Error() != werr.Error() {
 			t.Errorf("%s (PDA): error %v, plain algorithm %v", name, gerr, werr)

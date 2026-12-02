@@ -38,6 +38,23 @@ func (s *spyHypothesiser) HypothesiseWeighted(tr *state.Track, dets []state.Dete
 	return h, err
 }
 
+// HypothesiseWeightedScan passes the prepared scan on when the hypothesiser
+// behind the spy can use it, so the spy does not hide the index from the
+// associators.
+func (s *spyHypothesiser) HypothesiseWeightedScan(tr *state.Track, scan *association.Scan, t time.Time) ([]association.Weighted, error) {
+	var h []association.Weighted
+	var err error
+	if si, ok := s.inner.(association.ScanWeightedHypothesiser); ok {
+		h, err = si.HypothesiseWeightedScan(tr, scan, t)
+	} else {
+		h, err = s.inner.HypothesiseWeighted(tr, scan.Detections(), t)
+	}
+	s.mu.Lock()
+	s.calls = append(s.calls, h)
+	s.mu.Unlock()
+	return h, err
+}
+
 // largestCluster returns the number of tracks in the largest group connected
 // through shared candidate detections.
 func (s *spyHypothesiser) largestCluster() int {

@@ -41,9 +41,7 @@ func NewNearestNeighbour(h Hypothesiser, opts ...Option) (*NearestNeighbour, err
 
 // Associate implements DataAssociator.
 func (n *NearestNeighbour) Associate(tracks []*state.Track, dets []state.Detection, t time.Time) ([]Association, error) {
-	hyps, err := perTrack(tracks, n.workers, func(tr *state.Track) ([]state.Hypothesis, error) {
-		return n.hypothesiser.Hypothesise(tr, dets, t)
-	})
+	hyps, err := hypothesiseAll(n.hypothesiser, tracks, dets, t, n.workers)
 	if err != nil {
 		return nil, err
 	}

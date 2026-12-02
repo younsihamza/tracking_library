@@ -172,9 +172,12 @@ func (a *Associator) Associate(tracks []*state.Track, dets []state.Detection, t 
 	a.stats.Scans++
 	a.sync(tracks)
 
-	// Expand every history by every hypothesis of the current scan.
+	// Expand every history by every hypothesis of the current scan. The scan's
+	// detections are prepared once, so that each history finds the detections
+	// near it without testing all of them.
+	scan := association.NewScan(dets)
 	for _, tr := range tracks {
-		if err := a.expand(a.trees[tr], dets, t); err != nil {
+		if err := a.expand(a.trees[tr], scan, t); err != nil {
 			return nil, err
 		}
 	}
@@ -233,7 +236,8 @@ func (a *Associator) sync(tracks []*state.Track) {
 // sum of the parents' weights (Stone Soup's per-track normalisation, which is
 // the same constant for all of a track's histories and so does not change
 // which is best).
-func (a *Associator) expand(tr *tree, dets []state.Detection, t time.Time) error {
+func (a *Associator) expand(tr *tree, scan *association.Scan, t time.Time) error {
+	dets := scan.Detections()
 	logZ := math.Inf(-1)
 	for _, l := range tr.leaves {
 		logZ = logAddExp(logZ, l.logW)
@@ -241,7 +245,7 @@ func (a *Associator) expand(tr *tree, dets []state.Detection, t time.Time) error
 	var children []leaf
 	for pi, l := range tr.leaves {
 		tmp := state.NewTrack("", l.est, true)
-		hs, err := a.cfg.Hypothesiser.HypothesiseLog(tmp, dets, t)
+		hs, err := a.cfg.Hypothesiser.HypothesiseLogScan(tmp, scan, t)
 		if err != nil {
 			return fmt.Errorf("mht: %w", err)
 		}

@@ -497,16 +497,18 @@ func TestSeaThousandVessels(t *testing.T) {
 // radar scans and 10 AIS scans of about 9,600 detections each.
 //
 // Measured with seed 1 on a 12-thread laptop with 8 workers. The scores are
-// the same on every run; the timings are not (they varied by about 30% between
-// two runs, and the machine was not idle), and are only logged. The test takes
-// about two minutes, peaks at about 4 GB of memory, and is skipped under the
-// race detector, where it would take about eight times longer. Scored from 24 s
-// on, when the tracks have been confirmed, with a 100 m matching radius:
+// the same on every run; the timings are not (they moved by a factor of two
+// between runs on a busier machine) and are only logged. The test takes about
+// 12 seconds, is skipped under the race detector, and is skipped with -short.
+// Scored from 24 s on, when the tracks have been confirmed, with a 100 m
+// matching radius. The step times are one run each, back to back, first with
+// every detection tested against every track and then with the scan index
+// (association.Scan); the scores and tracks are identical in both:
 //
-//	        Step mean   worst      tracked  duplicate/false per scan  RMS     switches
-//	GNN     1.2–1.6 s   1.7–2.7 s  100.0%   15.2 / 11.2               12.0 m  139
-//	JPDA    0.6–0.7 s   1.0 s       99.9%   10.4 /  8.0               12.0 m  122
-//	MHT-3   2.7–2.8 s   3.9–4.1 s  100.0%    9.9 / 10.1               12.0 m  121
+//	        Step mean, all pairs   Step mean, indexed   tracked  duplicate/false per scan  RMS     switches
+//	GNN     571 ms                 57 ms                100.0%   15.2 / 11.2                12.0 m  139
+//	JPDA    777 ms                 68 ms                 99.9%   10.4 /  8.0                12.0 m  122
+//	MHT-3   3.45 s                 268 ms               100.0%    9.9 / 10.1                12.0 m  121
 //
 // Switches are over about 140,000 matched vessel-scans (0.1%). One seed: the
 // differences between the three methods in this table are within what another
@@ -515,9 +517,12 @@ func TestSeaThousandVessels(t *testing.T) {
 // most 4 tracks and MHT's at most 5; the harder question of 10,000 vessels
 // packed tightly is not asked here.
 //
-// GNN's step time is not its gate but its assignment: it builds one dense
-// matrix of (tracks with candidates) × (candidate detections + tracks), about
-// 9,000 × 18,000 floats (1.3 GB) per scan, and solves it as one problem.
+// GNN solves each cluster of competing tracks separately, which brought the
+// peak memory of the whole run from about 4 GB (one matrix of 9,000 × 18,000
+// floats a scan) to about 420 MB without changing any result. Its speed was
+// unchanged by that: a CPU profile put about two thirds of the time in the
+// gate's quick-reject loop over every track–detection pair (about 10⁸ a scan)
+// and none in the assignment, which the scan index then removed.
 func TestSeaTenThousandVessels(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scale test")

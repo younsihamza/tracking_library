@@ -81,7 +81,10 @@ type PDAHypothesiser struct {
 	cfg       PDAConfig
 }
 
-var _ WeightedHypothesiser = (*PDAHypothesiser)(nil)
+var (
+	_ WeightedHypothesiser     = (*PDAHypothesiser)(nil)
+	_ ScanWeightedHypothesiser = (*PDAHypothesiser)(nil)
+)
 
 // NewPDAHypothesiser validates cfg and returns a hypothesiser.
 func NewPDAHypothesiser(p filter.Predictor, u filter.Updater, cfg PDAConfig) (*PDAHypothesiser, error) {
@@ -114,7 +117,18 @@ func (h *PDAHypothesiser) Config() PDAConfig { return h.cfg }
 // measurement model, so bearings near ±π are not treated as far apart (Stone
 // Soup's density does not wrap).
 func (h *PDAHypothesiser) HypothesiseWeighted(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
-	out, err := h.logWeights(track, dets, t)
+	return h.hypothesiseWeighted(track, dets, t, nil)
+}
+
+// HypothesiseWeightedScan implements ScanWeightedHypothesiser: the weights
+// HypothesiseWeighted returns for the scan's detections, found without testing
+// the detections the scan shows to be out of the gate.
+func (h *PDAHypothesiser) HypothesiseWeightedScan(track *state.Track, scan *Scan, t time.Time) ([]Weighted, error) {
+	return h.hypothesiseWeighted(track, scan.dets, t, scan)
+}
+
+func (h *PDAHypothesiser) hypothesiseWeighted(track *state.Track, dets []state.Detection, t time.Time, scan *Scan) ([]Weighted, error) {
+	out, err := h.logWeights(track, dets, t, scan)
 	if err != nil {
 		return nil, err
 	}
@@ -151,14 +165,24 @@ func (h *PDAHypothesiser) HypothesiseWeighted(track *state.Track, dets []state.D
 // clutter density λ, so HypothesiseLog returns an error when ClutterDensity is
 // zero (estimated).
 func (h *PDAHypothesiser) HypothesiseLog(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
+	return h.hypothesiseLog(track, dets, t, nil)
+}
+
+// HypothesiseLogScan is HypothesiseLog for the detections of a prepared Scan,
+// found without testing the detections the scan shows to be out of the gate.
+func (h *PDAHypothesiser) HypothesiseLogScan(track *state.Track, scan *Scan, t time.Time) ([]Weighted, error) {
+	return h.hypothesiseLog(track, scan.dets, t, scan)
+}
+
+func (h *PDAHypothesiser) hypothesiseLog(track *state.Track, dets []state.Detection, t time.Time, scan *Scan) ([]Weighted, error) {
 	if h.cfg.ClutterDensity == 0 {
 		return nil, errors.New("association: log-likelihood ratios need a fixed ClutterDensity")
 	}
-	return h.logWeights(track, dets, t)
+	return h.logWeights(track, dets, t, scan)
 }
 
 // logWeights computes the hypotheses with unnormalised log weights.
-func (h *PDAHypothesiser) logWeights(track *state.Track, dets []state.Detection, t time.Time) ([]Weighted, error) {
+func (h *PDAHypothesiser) logWeights(track *state.Track, dets []state.Detection, t time.Time, scan *Scan) ([]Weighted, error) {
 	if track == nil || track.Len() == 0 {
 		return nil, errors.New("association: empty track")
 	}
@@ -173,14 +197,31 @@ func (h *PDAHypothesiser) logWeights(track *state.Track, dets []state.Detection,
 	validated := 0
 	logPD := math.Log(h.cfg.PDetect)
 
-	for i := range dets {
-		det := &dets[i]
-		e := cache.entry(det)
+	gateOf := func(e *measEntry) float64 {
 		if !e.thresholdSet {
 			e.threshold = SquaredMahalanobisGate(e.mp.Mean.Len(), h.cfg.PGate)
 			e.thresholdSet = true
 		}
-		threshold := e.threshold
+		return e.threshold
+	}
+	// With a prepared scan, only the detections the gate may let through are
+	// visited, in the order of dets; the others would have been rejected.
+	var cand []int
+	useScan := scan != nil && !h.cfg.IncludeAll
+	n := len(dets)
+	if useScan {
+		cand = scan.candidates(cache, gateOf)
+		n = len(cand)
+	}
+
+	for k := 0; k < n; k++ {
+		i := k
+		if useScan {
+			i = cand[k]
+		}
+		det := &dets[i]
+		e := cache.entry(det)
+		threshold := gateOf(e)
 		// A detection that is already too far along one coordinate cannot pass
 		// the gate. Rejecting it here skips the full test, not its outcome.
 		if !h.cfg.IncludeAll && e.reject(det.Z, threshold) {
@@ -280,16 +321,15 @@ func NewPDA(h WeightedHypothesiser, opts ...Option) (*PDA, error) {
 
 // AssociateMixture implements MixtureAssociator.
 func (p *PDA) AssociateMixture(tracks []*state.Track, dets []state.Detection, t time.Time) ([]MixtureAssociation, error) {
-	return perTrack(tracks, p.workers, func(tr *state.Track) (MixtureAssociation, error) {
-		hs, err := p.hypothesiser.HypothesiseWeighted(tr, dets, t)
-		if err != nil {
-			return MixtureAssociation{}, err
-		}
-		if err := checkWeighted(hs); err != nil {
-			return MixtureAssociation{}, err
-		}
-		return MixtureAssociation{Track: tr, Hypotheses: hs}, nil
-	})
+	hyps, err := hypothesiseAllWeighted(p.hypothesiser, tracks, dets, t, p.workers)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MixtureAssociation, len(tracks))
+	for i, hs := range hyps {
+		out[i] = MixtureAssociation{Track: tracks[i], Hypotheses: hs}
+	}
+	return out, nil
 }
 
 func checkWeighted(hs []Weighted) error {
@@ -352,16 +392,7 @@ func NewJPDA(h WeightedHypothesiser, maxJoint int, opts ...Option) (*JPDA, error
 
 // AssociateMixture implements MixtureAssociator.
 func (j *JPDA) AssociateMixture(tracks []*state.Track, dets []state.Detection, t time.Time) ([]MixtureAssociation, error) {
-	hyps, err := perTrack(tracks, j.workers, func(tr *state.Track) ([]Weighted, error) {
-		hs, err := j.hypothesiser.HypothesiseWeighted(tr, dets, t)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkWeighted(hs); err != nil {
-			return nil, err
-		}
-		return hs, nil
-	})
+	hyps, err := hypothesiseAllWeighted(j.hypothesiser, tracks, dets, t, j.workers)
 	if err != nil {
 		return nil, err
 	}
